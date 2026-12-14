@@ -23,7 +23,7 @@ arrow = ["dep:arrow-schema"]
 
 [dependencies]
 arrow-schema = { version = "60", optional = true }
-base64 = "0.22"
+base64 = "0.23"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

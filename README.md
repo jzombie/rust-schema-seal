@@ -1,6 +1,6 @@
 # schema-seal
 
-[![Coverage Status](https://coveralls.io/repos/github/jzombie/rust-schema-seal/badge.svg?branch=main)](https://coveralls.io/github/jzombie/rust-schema-seal?branch=main)
+[![Made with Rust](https://img.shields.io/badge/Made%20with-Rust-black?&logo=Rust)](https://www.rust-lang.org/) [![Coverage Status](https://coveralls.io/repos/github/jzombie/rust-schema-seal/badge.svg?branch=main)](https://coveralls.io/github/jzombie/rust-schema-seal?branch=main)
 
 A pure-Rust library for signing, versioning, and enforcing tabular data
 schemas (`TableSchema`). Define your schema in Rust code, seal it into a

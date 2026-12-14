@@ -26,7 +26,10 @@ mod _readme {}
 use std::collections::{BTreeMap, HashMap};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer};
+// Re-exported so sealers/verifiers can name key types without adding their
+// own `ed25519-dalek` dependency (version-drift would be a type mismatch).
+pub use ed25519_dalek::{SigningKey, VerifyingKey};
 
 // ── Hash backend (swappable implementation, pinned algorithm) ────────────────
 //
@@ -58,6 +61,15 @@ pub mod renderers;
 )]
 pub use renderers::markdown;
 pub use renderers::{schema_to_markdown, schema_to_svg};
+
+/// Test helper: verify a committed lock in `cargo test`, mint it with
+/// `SCHEMA_SEAL_MINT=1`. See [`testing`] for the workflow.
+pub mod testing;
+
+/// Runtime value validation: check a `serde_json::Value` against a
+/// [`TableSchema`] (read/write-path counterpart to [`diff`]). See
+/// [`validate`] for representation rules.
+pub mod validate;
 
 // ── Optional Arrow mapping (default-off `arrow` feature) ─────────────────────
 // The shared `LogicalType -> arrow-schema` converter. Kept in its own module
@@ -186,6 +198,18 @@ pub enum LogicalType {
         /// clean non-empty identifiers, unique within this level.
         fields: Vec<ColumnSpec>,
     },
+    /// Homogeneous repeated value (e.g. `Vec<String>`): an ordered JSON
+    /// array whose elements all share one [`LogicalType`]. Stored
+    /// canonically as `{"list": {"element": <logical_type>}}`. May nest up to
+    /// [`MAX_NESTING_DEPTH`] (`list` inside `list`, `table` inside `list`
+    /// and vice versa); each `List` level counts as one depth unit. Element
+    /// nullability is not modeled — JSON `null` array items are rejected.
+    /// Any difference inside `element` counts as a `logical_type` change
+    /// (conservative `Major` in `diff`), like nested `Table` fields.
+    List {
+        /// Shared element type of every array item.
+        element: Box<LogicalType>,
+    },
 }
 
 impl LogicalType {
@@ -283,6 +307,12 @@ impl LogicalType {
                     .map(|f| format!("{}: {}", f.name, f.logical_type.as_str_bounded(depth + 1)))
                     .collect();
                 format!("table({})", inner.join(", "))
+            }
+            Self::List { element } => {
+                if depth >= MAX_NESTING_DEPTH {
+                    return "list(...)".into();
+                }
+                format!("list({})", element.as_str_bounded(depth + 1))
             }
         }
     }
@@ -583,7 +613,10 @@ where
 /// Coupled to `LogicalType` via serde round-trip so adding a variant cannot
 /// silently drift (crate-minor per SPEC §3).
 fn is_builtin_type_name(name: &str) -> bool {
-    if matches!(name, "decimal128" | "decimal256" | "custom" | "table") {
+    if matches!(
+        name,
+        "decimal128" | "decimal256" | "custom" | "table" | "list"
+    ) {
         return true;
     }
     serde_json::from_value::<LogicalType>(serde_json::Value::String(name.to_string())).is_ok()
@@ -677,14 +710,16 @@ fn is_canonical_version(s: &str) -> bool {
 /// logical-type checks (nested `Table` fields up to [`MAX_NESTING_DEPTH`]).
 ///
 /// Single pre-order iterative pass over the tree: one explicit heap stack of
-/// `(column, table_depth)` frames plus a single reused `path: Vec<&str>`
-/// buffer. `path.truncate(depth); path.push(...)` restores the ancestor chain
-/// on every pop (depth counts enclosing tables), so path tracking performs
+/// `(column, path depth, nesting depth)` frames plus a single reused
+/// `path: Vec<&str>` buffer. `path.truncate(path_depth); path.push(...)`
+/// restores the ancestor chain on every pop (path depth counts enclosing
+/// named `Table` columns; nesting depth counts both `List` and `Table`
+/// levels toward the cap), so path tracking performs
 /// zero heap allocations on the happy path — segments are borrowed `&str`s
 /// and `join(".")` runs only inside the helpers' `Err` branches.
 /// Custom/decimal bounds are seal-time-only checks applied per node inside
 /// this same pass via [`check_custom_name`] / [`check_decimal_value`].
-fn validate_schema(schema: &TableSchema) -> Result<(), SealError> {
+pub(crate) fn validate_schema(schema: &TableSchema) -> Result<(), SealError> {
     if !is_clean_identifier(&schema.id) {
         return Err(SealError::InvalidSchema(
             "id must be non-empty with no leading/trailing whitespace".into(),
@@ -714,24 +749,49 @@ fn validate_schema(schema: &TableSchema) -> Result<(), SealError> {
         }
     }
     // One pass: structural shape + custom names + decimal bounds + depth cap.
-    // `stack` holds (column, enclosing-table depth); `path` is a single reused
-    // buffer of borrowed segments, truncated to `depth` on every pop so it
-    // always holds exactly the current node's ancestor chain plus its name.
+    // `stack` holds (column, path depth, nesting depth): `path` is a single
+    // reused buffer of borrowed segments, truncated to `path_depth` on every
+    // pop so it always holds exactly the current node's ancestor chain plus
+    // its name. `path_depth` counts enclosing named columns (`Table` levels
+    // only); `nesting_depth` counts both `List` and `Table` levels toward
+    // `MAX_NESTING_DEPTH`. The split matters because a `List` layer adds
+    // nesting without adding a path segment.
     use std::collections::HashSet;
-    let mut stack: Vec<(&ColumnSpec, usize)> = Vec::new();
+    let mut stack: Vec<(&ColumnSpec, usize, usize)> = Vec::new();
     for c in schema.columns.iter().rev() {
-        stack.push((c, 0));
+        stack.push((c, 0, 0));
     }
     let mut path: Vec<&str> = Vec::new();
-    while let Some((col, depth)) = stack.pop() {
-        path.truncate(depth);
+    while let Some((col, path_depth, nesting_depth)) = stack.pop() {
+        path.truncate(path_depth);
         path.push(col.name.as_str());
-        if let LogicalType::Custom { name, .. } = &col.logical_type {
-            check_custom_name(&path, name)?;
+        // Unwrap `List` layers, counting each as one depth unit: the element
+        // carries no name, so `path` stays the column's path throughout.
+        let mut lt = &col.logical_type;
+        let mut lt_depth = nesting_depth;
+        loop {
+            if let LogicalType::Custom { name, .. } = lt {
+                check_custom_name(&path, name)?;
+            }
+            check_decimal_value(&path, lt)?;
+            match lt {
+                LogicalType::List { element } => {
+                    lt_depth += 1;
+                    if lt_depth > MAX_NESTING_DEPTH {
+                        return Err(SealError::BadType(format!(
+                            "column `{}`: nested depth {} exceeds max {}",
+                            path.join("."),
+                            lt_depth,
+                            MAX_NESTING_DEPTH
+                        )));
+                    }
+                    lt = element;
+                }
+                _ => break,
+            }
         }
-        check_decimal_value(&path, &col.logical_type)?;
-        if let LogicalType::Table { fields } = &col.logical_type {
-            let table_depth = depth + 1;
+        if let LogicalType::Table { fields } = lt {
+            let table_depth = lt_depth + 1;
             if table_depth > MAX_NESTING_DEPTH {
                 return Err(SealError::BadType(format!(
                     "column `{}`: nested table depth {} exceeds max {}",
@@ -764,7 +824,7 @@ fn validate_schema(schema: &TableSchema) -> Result<(), SealError> {
                 }
             }
             for f in fields.iter().rev() {
-                stack.push((f, table_depth));
+                stack.push((f, path.len(), table_depth));
             }
         }
     }
@@ -1214,6 +1274,45 @@ pub fn verify_chain(chain: &[SealedFile], verifying_key: &VerifyingKey) -> Resul
     verify_chain_with(chain, |sealed, _is_tip| sealed.verify(verifying_key)).map(|_| ())
 }
 
+/// Compare two nested logical types at `path`, pushing specific `Major`
+/// reasons. Any difference inside `Table` fields or `List` elements is
+/// `Major`; mismatched kinds fall back to the generic type-change string.
+/// Bounded by [`MAX_NESTING_DEPTH`]: deeper levels return silently (the
+/// structural defect pass in [`diff`] already reports depth violations).
+fn diff_nested_logical_types(
+    old_lt: &LogicalType,
+    new_lt: &LogicalType,
+    path: &str,
+    depth: usize,
+    breaking: &mut Vec<String>,
+) {
+    match (old_lt, new_lt) {
+        (LogicalType::Table { fields: of }, LogicalType::Table { fields: nf }) => {
+            // Depth cap applies to containers only: the structural defect
+            // pass in `diff` already reports over-depth tables, and deeper
+            // levels return silently there. Leaf scalar comparisons below
+            // always run so a type change immediately inside a valid
+            // depth-16 `List` (leaf at depth 17) is still `Major`.
+            if depth > MAX_NESTING_DEPTH {
+                return;
+            }
+            diff_nested_fields(of, nf, path, depth, breaking)
+        }
+        (LogicalType::List { element: oe }, LogicalType::List { element: ne }) => {
+            if depth > MAX_NESTING_DEPTH {
+                return;
+            }
+            diff_nested_logical_types(oe, ne, path, depth + 1, breaking)
+        }
+        _ if old_lt != new_lt => breaking.push(format!(
+            "column `{path}` type changed: {} -> {}",
+            old_lt.as_str(),
+            new_lt.as_str()
+        )),
+        _ => {}
+    }
+}
+
 /// Compare two nested `fields` lists at `path` (e.g. `addr`), pushing
 /// specific `Major` reasons. Every nested difference is `Major` — including
 /// nullable relaxation and description/attrs edits, which are `Minor` only at
@@ -1260,10 +1359,16 @@ fn diff_nested_fields(
                 None => breaking.push(format!("column `{fp}` removed (nested table field)")),
                 Some(nf) => {
                     match (&of.logical_type, &nf.logical_type) {
-                        (
-                            LogicalType::Table { fields: of2 },
-                            LogicalType::Table { fields: nf2 },
-                        ) => diff_nested_fields(of2, nf2, &fp, depth + 1, breaking),
+                        (LogicalType::Table { .. }, LogicalType::Table { .. })
+                        | (LogicalType::List { .. }, LogicalType::List { .. }) => {
+                            diff_nested_logical_types(
+                                &of.logical_type,
+                                &nf.logical_type,
+                                &fp,
+                                depth + 1,
+                                breaking,
+                            )
+                        }
                         _ if of.logical_type != nf.logical_type => breaking.push(format!(
                             "column `{fp}` type changed: {} -> {}",
                             of.logical_type.as_str(),
@@ -1346,9 +1451,10 @@ fn diff_nested_fields(
 ///   Nested `table` fields follow the same structural rule per level.
 /// * removed column → `Major`
 /// * logical_type change → `Major`. Any difference inside nested `table`
-///   fields is `Major` and reported with its exact nested path and cause
-///   (never an identical `X -> X` string): removed/added/reordered nested
-///   field, nested type change, nested nullable/description/attrs change.
+///   fields or `list` elements is `Major` and reported with its exact nested
+///   path and cause (never an identical `X -> X` string): removed/added/
+///   reordered nested field, nested type change (including list element
+///   change), nested nullable/description/attrs change.
 /// * nullable true→false (tightening) → `Major` at top level; false→true →
 ///   `Minor` at top level. Inside nested tables every nullable change is `Major`.
 /// * added column: non-nullable → `Major`; nullable appended at end → `Minor`.
@@ -1427,16 +1533,38 @@ pub fn diff(old: &TableSchema, new: &TableSchema) -> Compatibility {
         }
     }
 
-    // Nested `table` defects are also breaking. Iterative heap-stack walk in
-    // strict pre-order schema sequence: children are pushed in reverse so
-    // `pop()` visits them front-to-back; depth beyond MAX_NESTING_DEPTH is a
-    // breaking reason and stops descent into that subtree.
+    // Nested `table`/`list` defects are also breaking. Iterative heap-stack
+    // walk in strict pre-order schema sequence: each level is scanned
+    // forward (list-depth defects emit in schema order), table frames are
+    // collected forward and pushed in reverse so `pop()` visits them
+    // front-to-back; depth beyond
+    // MAX_NESTING_DEPTH is a breaking reason and stops descent into that
+    // subtree. `List` layers are unwrapped (each counts as one depth unit)
+    // to reach tables nested inside them.
     for (side, cols) in [("old", &old.columns), ("new", &new.columns)] {
         let mut stack: Vec<(&Vec<ColumnSpec>, String, usize)> = Vec::new();
-        for c in cols.iter().rev() {
-            if let LogicalType::Table { fields } = &c.logical_type {
-                stack.push((fields, c.name.clone(), 1));
+        // Forward scan: list-depth defects emit in schema order at each
+        // level; table frames are collected forward and pushed in reverse
+        // so `pop()` still visits them front-to-back (strict pre-order).
+        let mut top_tables = Vec::new();
+        for c in cols.iter() {
+            let mut lt = &c.logical_type;
+            let mut list_depth = 0;
+            while let LogicalType::List { element } = lt {
+                list_depth += 1;
+                lt = element;
             }
+            if let LogicalType::Table { fields } = lt {
+                top_tables.push((fields, c.name.clone(), 1 + list_depth));
+            } else if list_depth > MAX_NESTING_DEPTH {
+                breaking.push(format!(
+                    "nested list `{}` depth {list_depth} exceeds max {MAX_NESTING_DEPTH} in {side} schema",
+                    c.name
+                ));
+            }
+        }
+        for t in top_tables.into_iter().rev() {
+            stack.push(t);
         }
         while let Some((fields, path, depth)) = stack.pop() {
             if depth > MAX_NESTING_DEPTH {
@@ -1466,10 +1594,30 @@ pub fn diff(old: &TableSchema, new: &TableSchema) -> Compatibility {
                     }
                 }
             }
-            for f in fields.iter().rev() {
-                if let LogicalType::Table { fields: inner } = &f.logical_type {
-                    stack.push((inner, format!("{path}.{}", f.name), depth + 1));
+            let mut child_tables = Vec::new();
+            for f in fields.iter() {
+                let mut lt = &f.logical_type;
+                let mut list_depth = 0;
+                while let LogicalType::List { element } = lt {
+                    list_depth += 1;
+                    lt = element;
                 }
+                if let LogicalType::Table { fields: inner } = lt {
+                    child_tables.push((
+                        inner,
+                        format!("{path}.{}", f.name),
+                        depth + 1 + list_depth,
+                    ));
+                } else if depth + list_depth > MAX_NESTING_DEPTH {
+                    breaking.push(format!(
+                        "nested list `{path}.{}` depth {} exceeds max {MAX_NESTING_DEPTH} in {side} schema",
+                        f.name,
+                        depth + list_depth
+                    ));
+                }
+            }
+            for t in child_tables.into_iter().rev() {
+                stack.push(t);
             }
         }
     }
@@ -1498,14 +1646,21 @@ pub fn diff(old: &TableSchema, new: &TableSchema) -> Compatibility {
                 None => breaking.push(format!("removed column `{name}`")),
                 Some((_, nc)) => {
                     match (&oc.logical_type, &nc.logical_type) {
-                        (LogicalType::Table { fields: of }, LogicalType::Table { fields: nf }) => {
+                        (LogicalType::Table { .. }, LogicalType::Table { .. })
+                        | (LogicalType::List { .. }, LogicalType::List { .. }) => {
                             // Recurse for exact nested path/cause; never emit
                             // an identical `X -> X` generic type-change string.
                             // No `!=` pre-check: it would redundantly traverse
                             // the whole unvalidated subtree before the depth
                             // guard inside can run; the recursion below reports
                             // nothing when both sides are identical.
-                            diff_nested_fields(of, nf, name, 1, &mut breaking);
+                            diff_nested_logical_types(
+                                &oc.logical_type,
+                                &nc.logical_type,
+                                name,
+                                1,
+                                &mut breaking,
+                            );
                         }
                         _ if oc.logical_type != nc.logical_type => {
                             breaking.push(format!(
@@ -2019,6 +2174,12 @@ fn arrow_type_name_bounded(t: &LogicalType, depth: usize) -> String {
         // Custom logicals default to string storage; callers that need a
         // narrower physical type map the name explicitly.
         LogicalType::Custom { .. } => "Utf8".into(),
+        LogicalType::List { element } => {
+            if depth >= MAX_NESTING_DEPTH {
+                return "List(...)".into();
+            }
+            format!("List({})", arrow_type_name_bounded(element, depth + 1))
+        }
         // Capped renderer: at most MAX_NESTING_DEPTH frames even on
         // unvalidated inputs, so no stack overflow.
         LogicalType::Table { fields } => {
@@ -2735,6 +2896,49 @@ mod tests {
             ),
             Err(SealError::BreakingChange(_))
         ));
+
+        // List columns: canonical wire form, seal round-trip, element-change
+        // diff is Major with the column path.
+        let list_schema = TableSchema {
+            id: "l".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "tags",
+                LogicalType::List {
+                    element: Box::new(LogicalType::Utf8),
+                },
+                false,
+                "Tags.",
+            )],
+        };
+        assert_eq!(
+            serde_json::to_value(&list_schema.columns[0].logical_type).unwrap(),
+            serde_json::json!({"list": {"element": "utf8"}})
+        );
+        assert_eq!(list_schema.columns[0].logical_type.as_str(), "list(utf8)");
+        let sealed_list = SealedFile::seal(
+            list_schema.clone(),
+            &sk,
+            SchemaMetadata::default(),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(sealed_list.verify_schema(&vk).unwrap(), &list_schema);
+        let mut list_changed = list_schema.clone();
+        list_changed.columns[0].logical_type = LogicalType::List {
+            element: Box::new(LogicalType::Int64),
+        };
+        match diff(&list_schema, &list_changed) {
+            Compatibility::Major { breaking } => assert!(
+                breaking
+                    .iter()
+                    .any(|m| m.contains("tags") && m.contains("type changed")),
+                "list element change must name tags, got {breaking:?}"
+            ),
+            other => panic!("list element change must be Major, got {other:?}"),
+        }
 
         // Determinism: multiple invalid nested tables report in forward order.
         let mk_bad_pair = || {
@@ -3680,6 +3884,80 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn list_table_sibling_error_paths_stay_accurate() {
+        // `List` adds nesting without adding a path segment: a defect in
+        // the second sibling must report `col.g`, never `col.f.g`.
+        let mut s = fixture_schema();
+        s.columns[0].name = "col".into();
+        s.columns[0].logical_type = LogicalType::List {
+            element: Box::new(LogicalType::Table {
+                fields: vec![
+                    ColumnSpec::new("f", LogicalType::Utf8, false, "F."),
+                    ColumnSpec::new("g", LogicalType::custom("Bad Name!"), false, "G."),
+                ],
+            }),
+        };
+        let err = validate_schema(&s).expect_err("bad custom must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("col.g") && !msg.contains("col.f.g"),
+            "sibling path corrupted: {msg}"
+        );
+    }
+
+    #[test]
+    fn diff_reports_leaf_change_inside_max_depth_list() {
+        // `List^16(Utf8)` seals at depth 16; the leaf lives at recursion
+        // depth 17. The container-only guard must not swallow the leaf
+        // type change.
+        fn list_n(n: usize, leaf: LogicalType) -> LogicalType {
+            let mut lt = leaf;
+            for _ in 0..n {
+                lt = LogicalType::List {
+                    element: Box::new(lt),
+                };
+            }
+            lt
+        }
+        fn table_n(n: usize, leaf: LogicalType) -> LogicalType {
+            let mut lt = leaf;
+            for _ in 0..n {
+                lt = LogicalType::Table {
+                    fields: vec![ColumnSpec::new("n", lt.clone(), false, "N.")],
+                };
+            }
+            lt
+        }
+        let mut old = fixture_schema();
+        old.columns.truncate(1);
+        old.columns[0].name = "c".into();
+        old.columns[0].logical_type = list_n(MAX_NESTING_DEPTH, LogicalType::Utf8);
+        validate_schema(&old).expect("List^16 must seal");
+        let mut new = old.clone();
+        new.version = "2".into();
+        new.columns[0].logical_type = list_n(MAX_NESTING_DEPTH, LogicalType::Int64);
+        assert!(
+            matches!(diff(&old, &new), Compatibility::Major { .. }),
+            "List^16 leaf change must be Major"
+        );
+        // Table^15(List(Utf8)): 15 tables + 1 list = 16 levels, leaf at 17.
+        let mut old_t = fixture_schema();
+        old_t.columns.truncate(1);
+        old_t.columns[0].name = "c".into();
+        old_t.columns[0].logical_type =
+            table_n(MAX_NESTING_DEPTH - 1, list_n(1, LogicalType::Utf8));
+        validate_schema(&old_t).expect("Table^15(List) must seal");
+        let mut new_t = old_t.clone();
+        new_t.version = "2".into();
+        new_t.columns[0].logical_type =
+            table_n(MAX_NESTING_DEPTH - 1, list_n(1, LogicalType::Int64));
+        assert!(
+            matches!(diff(&old_t, &new_t), Compatibility::Major { .. }),
+            "Table^15(List) leaf change must be Major"
+        );
     }
 
     #[test]

@@ -133,6 +133,10 @@ fn type_label(lt: &LogicalType, budget: usize) -> String {
                 .collect();
             format!("table({})", inner.join(", "))
         }
+        LogicalType::List { .. } if budget == 0 => "list(...)".into(),
+        LogicalType::List { element } => {
+            format!("list({})", type_label(element, budget - 1))
+        }
         _ => lt.as_str(),
     }
 }

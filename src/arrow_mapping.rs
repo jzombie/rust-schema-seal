@@ -20,6 +20,7 @@
 //! (`None` falls back to the `Utf8` default).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, IntervalUnit, Schema as ArrowSchema, TimeUnit};
 
@@ -111,6 +112,21 @@ fn to_arrow_type_depth(
         LogicalType::IntervalDayTime => Ok(DataType::Interval(IntervalUnit::DayTime)),
         LogicalType::IntervalMonthDayNano => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
         LogicalType::Custom { name, params } => Ok(custom(name, params).unwrap_or(DataType::Utf8)),
+        LogicalType::List { element } => {
+            // Element nullability is not modeled: list items are required.
+            // Depth counts like tables so unvalidated inputs can't recurse
+            // past [`MAX_NESTING_DEPTH`].
+            let list_depth = depth + 1;
+            if list_depth > MAX_NESTING_DEPTH {
+                return Err(SealError::BadType(format!(
+                    "nested list depth {list_depth} exceeds max {MAX_NESTING_DEPTH}"
+                )));
+            }
+            let inner = to_arrow_type_depth(element, custom, list_depth)?;
+            Ok(DataType::List(Arc::new(Field::new(
+                "element", inner, false,
+            ))))
+        }
         LogicalType::Table { fields } => {
             let table_depth = depth + 1;
             if table_depth > MAX_NESTING_DEPTH {

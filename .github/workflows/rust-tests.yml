@@ -124,3 +124,67 @@ jobs:
             exit 1
           fi
           echo "All platform, feature, and MSRV combinations succeeded."
+
+  coverage:
+    name: coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    needs: test_matrix
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust with llvm-tools
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-llvm-cov
+          checksum: true
+          fallback: none
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
+
+      # The instrumented suite runs exactly once (`--no-report`); both
+      # reports render from that single run.
+      - name: Generate coverage data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --all-features --no-report
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only > coverage-summary.txt
+          cat coverage-summary.txt
+
+      - name: Upload coverage summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f coverage-summary.txt ]; then
+            {
+              echo "### Coverage summary"
+              echo
+              echo '```text'
+              cat coverage-summary.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload to Coveralls
+        # Same-repo runs only: fork PRs carry a read-only token that cannot
+        # upload, and their coverage must not pollute `main`'s baseline.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
+        # Coveralls.io is down a lot, so don't fail the workflow if upload fails.
+        continue-on-error: true
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path-to-lcov: lcov.info

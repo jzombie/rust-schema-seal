@@ -1,4 +1,4 @@
-# schema-seal — Spec v0.1.0
+# schema-seal — Spec v0.1.1
 
 Normative wire specification for versioned, Ed25519-sealed tabular
 `TableSchema` definitions (nested struct columns and custom scalar types).
@@ -118,70 +118,56 @@ large_binary | date32/64 | time32_seconds/millis | time64_micros/nanos |
 timestamp_seconds/millis/micros/nanos_utc | duration_seconds/millis/micros/nanos |
 interval_year_month/day_time/month_day_nano | table(fields)`
 
-Nested tables use `Table { fields: Vec<ColumnSpec> }`, wire form
-`{"table": {"fields": [...]}}`. Decimal wire forms are tagged structs:
-`{"decimal128": {"precision": 10, "scale": 2}}`,
-`{"decimal256": {"precision": 40, "scale": 0}}`. Custom scalars use
-`{"custom": {"name": "cik"}}` or
-`{"custom": {"name": "cik", "params": {"digits": "10"}}}` with `params`
-sorted as above; an empty `params` map and an empty `attrs` map MUST be
-omitted from canonical bytes, as MUST `None` descriptions. Unit variants serialize as lowercase strings
-(`"utf8"`, `"int32"`, `"timestamp_nanos_utc"`, `"null"`, `"boolean"`, …).
-A column holds exactly one struct record
-(single-row `Struct` semantics, never a list of rows — one embedded sub-table
-per parent row, which is why the variant is named `Table`: the top-level
-schema is a table and a nested value is an embedded sub-table under the same
-`ColumnSpec` contract). Each entry is a full `ColumnSpec`, so `table` nests
-up to `MAX_NESTING_DEPTH = 16` levels (`table` inside `table`). Deeper
-nesting is rejected: each level costs 4 JSON containers
-(`{"table":{"fields":[{...}]}}`) on top of 4 outer envelope containers plus up
-to 3 for a leaf `Custom` with `params`, so depth 16 nests at most
-`4 + 4*16 + 3 = 71` containers — safely below `serde_json`'s default
-recursion limit of 128, guaranteeing every sealed lockfile parses back. The
-same bound caps all derived recursive impls (`Debug`, `Clone`, `PartialEq`,
-`Serialize`, `Drop`) and the `as_str` / `arrow_type_name` renderers at 16
-frames on every OS stack size.
-List/map/dictionary remain out of scope: model as `utf8` JSON or a new schema
-`id`. Domain scalars use `Custom { name, params }` (built via
-`LogicalType::custom("cusip")` or
-`LogicalType::custom_with_params("cik", [("digits", "10")])`): compared by
-name + params equality, defaulting to `Utf8` storage unless the caller maps
-the name explicitly. A logical type names a kind of value; a column names a
-field — many columns may share one type (e.g. field `manager_cik` of type
-`cik`).
-Custom names must be lowercase alphanumeric/underscore (enforced at seal
-time). A `Custom` name must not collide with a built-in type name
-(`null`, `boolean`, `int8`…`uint64`, `utf8`, …, `custom`, `table`,
-`decimal128`, `decimal256`); collisions are rejected at seal time. Decimal bounds
-(enforced at seal time, 1:1 Arrow mapping): Decimal128 precision 1..=38
-with scale -38..=precision, Decimal256 precision 1..=76 with scale
--76..=precision (Arrow negative scale is a power-of-10 multiplier).
-Nested `table` rules: every `fields` list is non-empty with clean unique
-names per level, at most `MAX_NESTING_DEPTH = 16` levels deep. Custom /
-decimal bounds are seal-time-only checks (`validate_schema`, enforced
-recursively per node inside the single validation pass); `diff()` performs
-no custom/decimal validation — it reports structural defects only (empty
-`fields`, unclean/duplicate nested names, depth violations). Any difference
-inside nested `fields` is a conservative `Major` with its exact nested path
-and cause (`column \`addr.city\` nullable changed`, `description`/`attrs`
-changed, nested field added/removed/reordered, nested type change): evolve
-nested shapes via a new top-level `id`. Nested field order is significant
-(`Struct` semantics). Top-level `description`/`attrs`-only edits and nullable
-appends stay `Minor`; their nested counterparts are always `Major`.
-Adding a variant is a crate-minor change;
-existing variants never change serialization, so old seals keep verifying.
-Callers map to backends (non-normative Rust guidance; wire rules above are
-authoritative for other languages):
+### Wire forms
 
-* Arrow: prefer the optional `arrow` feature converter
-  `schema_seal::to_arrow_schema(&verified)` (shared mapping, never
-  duplicated). Without the feature, `arrow_type_name(LogicalType)` gives the
-  dependency-free type string and callers build
-  `Field::new(name, DataType::Utf8, nullable).with_metadata(description)`.
-  The `DataType` string never enters the lockfile (an arrow-rs upgrade MUST
-  NOT look like a schema change).
-* CSV: `nullable=false` → required header; `order_significant=false`
-  → set-membership check instead of ordinal check.
+| Variant | Canonical bytes |
+|---|---|
+| Unit (`utf8`, `int32`, …) | `"utf8"` (lowercase string) |
+| `Decimal128(p, s)` | `{"decimal128":{"precision":10,"scale":2}}` |
+| `Decimal256(p, s)` | `{"decimal256":{"precision":40,"scale":0}}` |
+| `Custom { name }` | `{"custom":{"name":"cik"}}` |
+| `Custom { name, params }` | `{"custom":{"name":"cik","params":{"digits":"10"}}}` |
+| `Table { fields }` | `{"table":{"fields":[{"name":"city","logical_type":"utf8","nullable":false}]}}` |
+
+A column holds exactly one struct record (single-row `Struct` semantics,
+never a list of rows).
+
+### Omission rules
+
+An empty `params` map, an empty `attrs` map, and `None` descriptions MUST be
+omitted from canonical bytes.
+
+### Validation (seal time)
+
+* `Custom` names MUST match `^[a-z0-9_]+$` (non-empty lowercase ASCII
+  alphanumeric/underscore) and MUST NOT collide with any built-in scalar
+  type name or tagged variant key (`custom`, `table`, `decimal128`,
+  `decimal256`).
+* Decimal bounds (1:1 Arrow mapping): Decimal128 precision `1..=38`, scale
+  `-38..=precision`; Decimal256 precision `1..=76`, scale
+  `-76..=precision` (Arrow negative scale is a power-of-10 multiplier).
+* Every nested `fields` list MUST be non-empty with clean (non-empty, no
+  leading/trailing whitespace) unique names per
+  level, at most `MAX_NESTING_DEPTH = 16` deep; nested field order is
+  significant (`Struct` semantics). Depth 16 nests at most
+  `4 + 4*16 + 3 = 71` JSON containers, below `serde_json`'s default
+  recursion limit of 128, so every sealed lockfile parses back.
+
+`Custom`/decimal bounds are seal-time-only (`validate_schema`); `diff()`
+checks structure only.
+
+### Evolution
+
+Any difference inside nested `fields` is a conservative `Major` reported
+with its exact nested path; see §4 for the top-level rules.
+Adding a variant is a crate-minor change; existing variants never change
+serialization, so old seals keep verifying.
+Callers map to backends (non-normative guidance; wire rules above are
+authoritative): prefer `schema_seal::to_arrow_schema(&verified)` with the
+`arrow` feature, else `arrow_type_name(LogicalType)`; the `DataType` string
+never enters the lockfile (an arrow-rs upgrade does not look like a schema
+change). CSV: `nullable=false` → required header,
+`order_significant=false` → set-membership check.
 
 ## 4. Compatibility — always backward-compatible (`BACKWARD_TRANSITIVE`)
 
@@ -350,7 +336,7 @@ current schemas.
 
 ## 7. Future patterns (Non-Normative)
 
-> Deferred design: v0.1.0 ships only the concrete `TableSchema` lockfile.
+> Deferred design: the `0.1.x` series ships only the concrete `TableSchema` lockfile.
 > The notes below are not implemented.
 
 Anything implementing `canonical_bytes() -> Vec<u8>` could get the same
@@ -430,7 +416,7 @@ Threat model (see `SECURITY.md` for reporting):
   existence prior to a UTC instant requires external RFC 3161 notarization
   or a witnessed transparency log.
 * Key compromise and cross-protocol replay: lifecycle follows
-  active / retired / revoked states. v0.1.0 uses a single key without role
+  active / retired / revoked states. The `0.1.x` series uses a single key without role
   separation or thresholds and no PAE-style prefix. Private keys MUST stay
   out of repos, keys MUST NOT be reused across protocols, compromised keys
   MUST be marked `revoked`, and semantic changes (for example

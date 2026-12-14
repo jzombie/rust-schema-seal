@@ -1,0 +1,96 @@
+{
+  "metadata": {
+    "supersedes": "9",
+    "note": "append nullable item_7"
+  },
+  "schema": {
+    "id": "tenk_raw",
+    "version": "10",
+    "order_significant": true,
+    "columns": [
+      {
+        "name": "ticker_symbol",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Directory ticker."
+      },
+      {
+        "name": "cik",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Zero-padded CIK."
+      },
+      {
+        "name": "accession_number",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Canonical accession."
+      },
+      {
+        "name": "raw_text",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Filing text."
+      },
+      {
+        "name": "filed_date",
+        "logical_type": "date32",
+        "nullable": true,
+        "description": "YYYY-MM-DD."
+      },
+      {
+        "name": "form_type",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "10-K / 10-K/A."
+      },
+      {
+        "name": "fy",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Fiscal year."
+      },
+      {
+        "name": "fp",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Fiscal period."
+      },
+      {
+        "name": "is_adequate",
+        "logical_type": "boolean",
+        "nullable": true,
+        "description": "Adequacy flag."
+      },
+      {
+        "name": "is_canonical",
+        "logical_type": "boolean",
+        "nullable": true,
+        "description": "Canonical flag."
+      },
+      {
+        "name": "canonical_accession",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Canonical accession."
+      },
+      {
+        "name": "item_1",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Item 1 (Business) text."
+      },
+      {
+        "name": "item_7",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Item 7 (MD&A) text."
+      }
+    ]
+  },
+  "seal": {
+    "key_id": "fe812c12f3ab4ce6",
+    "sealed_at": "2026-10-01T00:00:00Z",
+    "signature": "A/aMcrjW01rPqRMHsvDLd70CfPOPaRu/z3NR1xd8mSzev0hoK0KMS2Z+6AKihLjTtmjwrevHZA8Qf1ra7IKIDA=="
+  }
+}

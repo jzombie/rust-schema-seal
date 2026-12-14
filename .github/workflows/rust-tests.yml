@@ -1,0 +1,126 @@
+name: rust-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Ensure only one run per branch/PR at a time. If new commits are pushed,
+# older jobs will be automatically canceled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test_matrix:
+    name: test (OS = ${{ matrix.os }}, flags = ${{ matrix.flags || 'default' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        flags: ['', '--all-features']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-${{ matrix.flags || 'default' }}
+
+      # NOTE: `--all-targets` is `--lib --bins --tests --benches --examples`
+      # and explicitly excludes `--doc`, so doctests need their own steps.
+      # Default flags = arrow-free core; `--all-features` adds the
+      # sealed-Parquet round-trip (`required-features = ["arrow"]`).
+      - name: Test (unit, integration, examples)
+        run: cargo test --all-targets ${{ matrix.flags }}
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Test doctests (README snippets)
+        run: cargo test --doc ${{ matrix.flags }}
+        env:
+          RUSTFLAGS: -D warnings
+
+  # `rust-version` is read from Cargo.toml (single source of truth), not
+  # duplicated here: the MSRV floor is a contract, raised only intentionally
+  # when a language feature or dependency forces it.
+  msrv:
+    name: msrv (Cargo.toml rust-version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Parse without cargo: the toolchain that provides cargo isn't
+      # installed yet at this point. Plain grep/sed: no interpreter
+      # version assumptions beyond bash itself.
+      - name: Read MSRV from Cargo.toml
+        id: msrv-version
+        shell: bash
+        run: |
+          version=$(grep '^rust-version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "MSRV from Cargo.toml: ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust MSRV
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.msrv-version.outputs.version }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-${{ steps.msrv-version.outputs.version }}
+
+      - name: Test MSRV (unit, integration, examples, default features)
+        run: cargo test --locked --all-targets
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Test MSRV doctests (default features)
+        run: cargo test --locked --doc
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Test MSRV (unit, integration, examples, all features)
+        run: cargo test --locked --all-targets --all-features
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Test MSRV doctests (all features)
+        run: cargo test --locked --doc --all-features
+        env:
+          RUSTFLAGS: -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    needs: [test_matrix, msrv]
+    if: ${{ always() }}
+    steps:
+      - name: Evaluate matrix results
+        run: |
+          result_matrix="${{ needs.test_matrix.result }}"
+          result_msrv="${{ needs.msrv.result }}"
+          echo "Matrix job concluded with: ${result_matrix}"
+          echo "MSRV job concluded with: ${result_msrv}"
+          if [ "${result_matrix}" != "success" ] || [ "${result_msrv}" != "success" ]; then
+            exit 1
+          fi
+          echo "All platform, feature, and MSRV combinations succeeded."

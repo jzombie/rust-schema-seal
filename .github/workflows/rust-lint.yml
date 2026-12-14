@@ -1,0 +1,139 @@
+name: rust-lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Ensure only one run per branch/PR at a time. If new commits are pushed,
+# older jobs will be automatically canceled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  udeps:
+    name: udeps
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: udeps
+
+      - name: Install cargo-udeps
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-udeps >/dev/null 2>&1; then
+            cargo install cargo-udeps --locked
+          else
+            echo "cargo-udeps already installed; skipping"
+          fi
+
+      # Dev-deps `arrow`/`parquet` are only exercised with `--all-features`
+      # (`parquet_roundtrip` has `required-features = ["arrow"]`), so the
+      # default-features build would falsely flag them as unused.
+      - name: Check unused dependencies (all features)
+        run: cargo udeps --all-targets --all-features
+
+  linux-lint-tools:
+    name: lint (linux tools)
+    runs-on: ubuntu-latest
+    # Deliberately independent of `udeps`: nightly-only tooling must never
+    # block stable fmt/clippy/doc/deny/audit. Each job gates branch
+    # protection on its own.
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint
+
+      # Install deny/audit/sort via pinned installer action (no `curl | sh`).
+      # SHA + version comment borrowed from oxdock-rs CI.
+      - name: Install tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny,cargo-audit,cargo-sort
+          checksum: true
+          fallback: none
+
+      # Ensure Cargo.toml files are sorted
+      - name: Check Cargo manifest sorting
+        run: cargo sort --check
+
+      # Check formatting
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # Default features = arrow-free core; all features adds the
+      # sealed-Parquet round-trip. Both must be clippy-clean.
+      - name: Run Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Fail if any documentation warnings occur. `--all-features`
+      # matches `[package.metadata.docs.rs] all-features = true`.
+      # The `--document-private-items` build is the strict superset; the
+      # public-only build below mirrors exactly what docs.rs renders.
+      - name: Check documentation (all items)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --document-private-items
+
+      - name: Check documentation (public API, docs.rs parity)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+
+      # Security: cargo-deny (policy in deny.toml, allowlist derived
+      # from the locked tree; copyleft only inside r-efi's MIT/Apache OR)
+      - name: Run cargo-deny
+        run: cargo deny check
+
+      # Security: cargo-audit on Cargo.lock
+      - name: Run cargo-audit
+        run: cargo audit
+
+  clippy-windows:
+    name: lint (windows runner)
+    runs-on: windows-latest
+    # See above: stable lint never waits on nightly `udeps`.
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy-windows
+
+      - name: Run Clippy on Windows runner (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run Clippy on Windows runner (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check formatting on Windows runner
+        run: cargo fmt --all -- --check

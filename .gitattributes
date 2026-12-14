@@ -1,0 +1,4 @@
+*.sealed.json text eol=lf
+assets/*.svg text eol=lf
+schemas/*.json text eol=lf
+trusted_keys/* text eol=lf

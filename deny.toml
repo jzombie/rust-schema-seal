@@ -1,0 +1,36 @@
+# cargo-deny supply-chain gate. Run with `cargo deny check`.
+# License allowlist is derived from the actual locked tree
+# (`cargo metadata --all-features`); every entry below is exercised.
+
+[advisories]
+# Unmaintained/yanked use cargo-deny built-in defaults (baseline: clean).
+# Ignores must name a RUSTSEC id with justification, never a bare crate.
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[licenses]
+# Every license identifier observed in Cargo.lock (direct + transitive).
+# Copyleft appears only inside `r-efi`'s
+# `MIT OR Apache-2.0 OR LGPL-2.1-or-later`, usable under MIT/Apache-2.0,
+# so LGPL itself is deliberately NOT blanket-allowed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "BSD-1-Clause",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Zlib",
+    "BSL-1.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

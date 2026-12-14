@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "key_id": "fe812c12f3ab4ce6",
+      "algorithm": "ed25519",
+      "scope": ["tenk_raw"],
+      "status": "active",
+      "origin": "Test-only key. Produced by examples/gen_fixtures.rs from TEST_SK_HEX (fixed 0x07 bytes). Signs the committed test fixtures only; never production data.",
+      "pubkey_file": "fe812c12f3ab4ce6.pub.hex"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "metadata": {
+    "note": "v1 initial"
+  },
+  "schema": {
+    "id": "tenk_raw",
+    "version": "1",
+    "order_significant": true,
+    "columns": [
+      {
+        "name": "ticker_symbol",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Directory ticker."
+      },
+      {
+        "name": "cik",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Zero-padded CIK."
+      },
+      {
+        "name": "accession_number",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Canonical accession."
+      },
+      {
+        "name": "raw_text",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Filing text."
+      }
+    ]
+  },
+  "seal": {
+    "key_id": "fe812c12f3ab4ce6",
+    "sealed_at": "2026-01-01T00:00:00Z",
+    "signature": "OF2JapfdPV8nvPnBEysaDtilqFm9r1qBtF44e1WN73ggngBn56f9okwR/3iyBPz45d7X6yR67p8vQeXd6QVUDQ=="
+  }
+}

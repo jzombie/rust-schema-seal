@@ -1,0 +1,54 @@
+{
+  "metadata": {
+    "supersedes": "2",
+    "note": "append nullable form_type"
+  },
+  "schema": {
+    "id": "tenk_raw",
+    "version": "3",
+    "order_significant": true,
+    "columns": [
+      {
+        "name": "ticker_symbol",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Directory ticker."
+      },
+      {
+        "name": "cik",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "Zero-padded CIK."
+      },
+      {
+        "name": "accession_number",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Canonical accession."
+      },
+      {
+        "name": "raw_text",
+        "logical_type": "utf8",
+        "nullable": false,
+        "description": "Filing text."
+      },
+      {
+        "name": "filed_date",
+        "logical_type": "date32",
+        "nullable": true,
+        "description": "YYYY-MM-DD."
+      },
+      {
+        "name": "form_type",
+        "logical_type": "utf8",
+        "nullable": true,
+        "description": "10-K / 10-K/A."
+      }
+    ]
+  },
+  "seal": {
+    "key_id": "fe812c12f3ab4ce6",
+    "sealed_at": "2026-03-01T00:00:00Z",
+    "signature": "8tYxI2Ix+6AzJUeQx14siIzkWTOdItN7u7RrZzPo3BkTFK8SFIphdXqg2rj64tzFpTktxCEJqQBg89rLfGFbCw=="
+  }
+}

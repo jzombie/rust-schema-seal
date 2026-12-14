@@ -16,6 +16,11 @@ categories = ["cryptography", "data-structures", "development-tools"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[[bin]]
+name = "schema-seal"
+path = "src/bin/schema-seal.rs"
+required-features = ["cli"]
+
 [features]
 default = []
 # Reusable `LogicalType -> arrow-schema` mapping (see `src/arrow_mapping.rs`).
@@ -43,11 +48,6 @@ thiserror = "2"
 arrow = "60"
 parquet = "60"
 rand = "0.10"
-
-[[bin]]
-name = "schema-seal"
-path = "src/bin/schema-seal.rs"
-required-features = ["cli"]
 
 [[example]]
 name = "parquet_roundtrip"

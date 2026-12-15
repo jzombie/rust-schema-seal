@@ -126,6 +126,11 @@ No keys, no trust store, no signatures.
 3. **Gate** every run: `assert_lockfiles_match` fails on any code versus
    file byte difference, `assert_chain_compatible` rejects breaking steps
    between versions, `assert_specs_committed` fails on uncommitted lockfiles.
+   Keyless repos have no signatures, so the commit is the approval: it
+   requires every lockfile to have a git commit and the lockfile
+   directory to be clean, so dumped-but-uncommitted files or dirty
+   lockfile edits cannot pass. Where there is no commit to bind to
+   (tarballs, `cargo package` output, `.git`-less containers) it skips.
 
 ```rust
 # fn main() {

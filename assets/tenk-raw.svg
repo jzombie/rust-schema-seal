@@ -19,25 +19,25 @@
   <text x="28" y="38" class="topline">TableSchema “tenk_raw” v1</text>
   <text x="28" y="58" class="sub">columns: ordered Vec&lt;ColumnSpec&gt; — order is significant</text>
   <g>
-  <rect x="28" y="74" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="74" width="624" height="46" rx="6" class="leaf"/>
   <title>Directory ticker.</title>
   <text x="42" y="93" class="col">ticker_symbol <tspan class="type">: utf8 (required)</tspan></text>
   <text x="42" y="110" class="desc">Directory ticker.</text>
   </g>
   <g>
-  <rect x="28" y="126" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="126" width="624" height="46" rx="6" class="leaf"/>
   <title>Zero-padded CIK.</title>
   <text x="42" y="145" class="col">cik <tspan class="type">: utf8 (nullable)</tspan></text>
   <text x="42" y="162" class="desc">Zero-padded CIK.</text>
   </g>
   <g>
-  <rect x="28" y="178" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="178" width="624" height="46" rx="6" class="leaf"/>
   <title>Canonical accession.</title>
   <text x="42" y="197" class="col">accession_number <tspan class="type">: utf8 (required)</tspan></text>
   <text x="42" y="214" class="desc">Canonical accession.</text>
   </g>
   <g>
-  <rect x="28" y="230" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="230" width="624" height="46" rx="6" class="leaf"/>
   <title>Filing text.</title>
   <text x="42" y="249" class="col">raw_text <tspan class="type">: utf8 (required)</tspan></text>
   <text x="42" y="266" class="desc">Filing text.</text>

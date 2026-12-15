@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-15
+
+### Added
+
+- `ValidationMode` (`Open` / `Strict`) plus closed-world validators
+  `validate_json_against_schema_strict`, `validate_column_strict`, and
+  `validate_logical_type_strict` for write paths and struct-conformance tests.
+  The explicit-mode entry points `validate_json_against_schema_with_mode`,
+  `validate_column_with_mode`, and `validate_logical_type_with_mode` accept
+  a `ValidationMode` directly.
+- `testing::assert_struct_conforms`: closed-world sample check for
+  `#[derive(Serialize)]` structs.
+- `testing::assert_specs_committed` worktree skip: no git worktree
+  (tarballs, `cargo package` output, `.git`-less containers) now skips
+  commit binding instead of failing.
+
+### Fixed
+
+- SVG diagrams (`schema_to_svg`): content rows now end 20px inside the
+  outer frame on both sides instead of touching its right stroke.
+  Regenerated `assets/*.svg`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

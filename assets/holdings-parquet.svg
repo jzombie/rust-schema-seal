@@ -20,25 +20,25 @@
   <text x="28" y="58" class="sub">columns: ordered Vec&lt;ColumnSpec&gt; — order is significant</text>
   <text x="28" y="74" class="sub">Holdings with an embedded address table (Parquet demo).</text>
   <g>
-  <rect x="28" y="92" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="92" width="624" height="46" rx="6" class="leaf"/>
   <title>Directory ticker.</title>
   <text x="42" y="111" class="col">ticker_symbol <tspan class="type">: utf8 (required)</tspan></text>
   <text x="42" y="128" class="desc">Directory ticker.</text>
   </g>
   <g>
-  <rect x="28" y="144" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="144" width="624" height="46" rx="6" class="leaf"/>
   <title>Zero-padded CIK.</title>
   <text x="42" y="163" class="col">cik <tspan class="type">: utf8 (nullable)</tspan></text>
   <text x="42" y="180" class="desc">Zero-padded CIK.</text>
   </g>
   <g>
-  <rect x="28" y="196" width="644" height="46" rx="6" class="leaf"/>
+  <rect x="28" y="196" width="624" height="46" rx="6" class="leaf"/>
   <title>Share count.</title>
   <text x="42" y="215" class="col">shares <tspan class="type">: int64 (nullable)</tspan></text>
   <text x="42" y="232" class="desc">Share count.</text>
   </g>
   <g>
-  <rect x="28" y="248" width="644" height="186" rx="8" class="mid"/>
+  <rect x="28" y="248" width="624" height="186" rx="8" class="mid"/>
   <title>Mailing address.</title>
   <text x="42" y="272" class="col">address <tspan class="type">: table { street, zip } (nullable)</tspan></text>
   <text x="42" y="288" class="desc">Mailing address.</text>
@@ -46,13 +46,13 @@
   <text x="123" y="311" text-anchor="middle" fill="#ffffff" class="badge">TABLE</text>
   </g>
   <g>
-  <rect x="48" y="326" width="624" height="46" rx="6" class="leaf"/>
+  <rect x="48" y="326" width="604" height="46" rx="6" class="leaf"/>
   <title>Street.</title>
   <text x="62" y="345" class="col">street <tspan class="type">: utf8 (nullable)</tspan></text>
   <text x="62" y="362" class="desc">Street.</text>
   </g>
   <g>
-  <rect x="48" y="378" width="624" height="46" rx="6" class="leaf"/>
+  <rect x="48" y="378" width="604" height="46" rx="6" class="leaf"/>
   <title>ZIP.</title>
   <text x="62" y="397" class="col">zip <tspan class="type">: utf8 (nullable)</tspan></text>
   <text x="62" y="414" class="desc">ZIP.</text>

@@ -295,7 +295,10 @@ pub fn schema_to_svg(schema: &TableSchema) -> String {
     let content_top = 74usize + if schema_desc.is_some() { 18 } else { 0 };
     let footer_h = 44usize;
     let total_h = content_top + rows_h + 14 + footer_h + MARGIN;
-    let content_w = WIDTH - MARGIN - CONTENT_X;
+    // Symmetric side padding: content starts at CONTENT_X (28) and ends
+    // CONTENT_X before the viewBox edge, so rows sit 20px inside the outer
+    // box on both sides instead of touching its right stroke.
+    let content_w = WIDTH - CONTENT_X - CONTENT_X;
 
     let mut out = String::new();
     out.push_str(&format!(

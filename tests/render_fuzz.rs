@@ -598,8 +598,8 @@ fn huge_descriptions_stay_layout_bounded() {
         nested.chars().count()
     );
     // Schema subtitle uses the 12.5px budget (`char_px = 8`): it must end
-    // at or inside the outer frame (28 + budget * 8 <= 672 < 680 viewBox).
-    let content_w = 680 - 8 - 28;
+    // at or inside the content frame (28 + budget * 8 <= 652 < 680 viewBox).
+    let content_w = 680 - 28 - 28;
     let sub = svg_big
         .lines()
         .find(|l| l.contains("y=\"74\" class=\"sub\""))
@@ -658,7 +658,7 @@ fn huge_descriptions_stay_layout_bounded() {
                 .to_string()
         })
         .collect();
-    // Headers lvl0/lvl1/lvl2 + leaf at widths 644/624/604/584.
+    // Headers lvl0/lvl1/lvl2 + leaf at widths 624/604/584/564.
     assert_eq!(deep_descs.len(), 4, "got:\n{svg_deep}");
     let mut prev = usize::MAX;
     for (depth, body) in deep_descs.iter().enumerate() {

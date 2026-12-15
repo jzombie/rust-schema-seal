@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (tarballs, `cargo package` output, `.git`-less containers) now skips
   commit binding instead of failing.
 
+### Fixed
+
+- SVG diagrams (`schema_to_svg`): content rows now end 20px inside the
+  outer frame on both sides instead of touching its right stroke.
+  Regenerated `assets/*.svg`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

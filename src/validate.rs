@@ -972,6 +972,62 @@ mod tests {
     }
 
     #[test]
+    fn strict_nested_nullable_missing_passes() {
+        // A missing nullable field inside a nested table takes the
+        // `slot.is_none()` path of the nested-table walker.
+        let spec = TableSchema {
+            id: "n".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec {
+                name: "sub".into(),
+                logical_type: LogicalType::Table {
+                    fields: vec![
+                        col("req", LogicalType::Utf8, false),
+                        col("opt", LogicalType::Utf8, true),
+                    ],
+                },
+                nullable: false,
+                description: None,
+                attrs: BTreeMap::new(),
+            }],
+        };
+        validate_json_against_schema_strict(&spec, &serde_json::json!({"sub": {"req": "x"}}))
+            .unwrap();
+    }
+
+    #[test]
+    fn large_schemas_take_hashset_uniqueness_path() {
+        // More than 32 columns forces `check_unique_columns` onto its
+        // `HashSet` path instead of the small-slice scan.
+        let mut cols = Vec::new();
+        for i in 0..40 {
+            cols.push(col(&format!("c{i:02}"), LogicalType::Utf8, false));
+        }
+        let big = TableSchema {
+            id: "big".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: cols,
+        };
+        let mut obj = serde_json::Map::new();
+        for i in 0..40 {
+            obj.insert(format!("c{i:02}"), serde_json::json!("x"));
+        }
+        let value = serde_json::Value::Object(obj.clone());
+        validate_json_against_schema_strict(&big, &value).unwrap();
+        // A duplicate buried past index 32 still fails instead of masking
+        // undeclared keys through the `HashSet` path.
+        let mut dup = big.clone();
+        dup.columns[39].name = dup.columns[0].name.clone();
+        let err = validate_json_against_schema_strict(&dup, &value)
+            .expect_err("large duplicate schema must fail");
+        assert!(err.message.contains("duplicate"), "{err}");
+    }
+
+    #[test]
     fn with_mode_entry_points_are_public_and_consistent() {
         let clean = serde_json::json!({
             "id": "a", "n": 3, "flag": true, "small": -5, "sub": {"x": "y"},

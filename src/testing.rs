@@ -737,6 +737,96 @@ mod keyless_tests {
     }
 
     #[test]
+    fn assert_struct_conforms_rejects_unserializable_sample() {
+        // A serializer that always fails covers the serialize-failure
+        // panic in `assert_struct_conforms` (message-asserted so the test
+        // cannot pass via the strict-validation panic below it).
+        struct Boom;
+        impl serde::Serialize for Boom {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let spec = spec("s", "1", false);
+        let failed = std::panic::catch_unwind(|| assert_struct_conforms(&spec, &Boom));
+        let msg = failed.expect_err("unserializable sample must fail");
+        let msg = msg.downcast_ref::<String>().expect("panic message");
+        assert!(msg.contains("serialize s sample"), "{msg}");
+    }
+
+    #[test]
+    fn specs_committed_skips_gitignored_subdir() {
+        // Gitignored trees under an ancestor `.git` (e.g. `target/`
+        // output): `git check-ignore` reports them ignored, so commit
+        // binding skips instead of flagging untracked lockfiles. Without
+        // the skip, the untracked dump below would fail the status gate.
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let outer = tmpdir("gitignored");
+        let out = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&outer)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git init must succeed");
+        std::fs::write(outer.join(".gitignore"), "ignored/\n").unwrap();
+        let ignored = outer.join("ignored");
+        std::fs::create_dir_all(&ignored).unwrap();
+        let specs = vec![spec("s", "1", false)];
+        dump_specs_to_dir(&specs, &ignored).unwrap();
+        assert_specs_committed(&specs, &ignored, ".");
+        let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn specs_committed_skips_bare_repo() {
+        // Bare repos are not worktrees: `rev-parse --is-inside-work-tree`
+        // prints `false`, so commit binding skips.
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let bare = tmpdir("barerepo");
+        let out = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&bare)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git init --bare must succeed");
+        let specs = vec![spec("s", "1", false)];
+        assert_specs_committed(&specs, &bare, ".");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn specs_committed_fails_closed_on_unreadable_git() {
+        // A corrupt `.git` (gitfile format error, not "not a git
+        // repository") must panic, never skip: unknown git failures are
+        // fail-closed.
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tmpdir("badgit");
+        std::fs::write(dir.join(".git"), "garbage").unwrap();
+        let specs = vec![spec("s", "1", false)];
+        let bad = std::panic::catch_unwind(|| assert_specs_committed(&specs, &dir, "."));
+        assert!(bad.is_err(), "unreadable .git must fail, never skip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn specs_committed_skips_without_git_worktree() {
         // Tarball / container builds: no `.git`, no commit to bind - must
         // skip, never fail. `assert_specs_committed` returns normally.

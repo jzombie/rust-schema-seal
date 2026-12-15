@@ -37,9 +37,11 @@ be skipped on patches (applying them on a patch would corrupt
 3. `CHANGELOG.md`: rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`
    (UTC date), then restore a fresh empty `## [Unreleased]` heading
    above the new entry for the next cycle. Keep history rows (`0.1.1`,
-   `0.1.0`) untouched. Patch releases get one maintenance line
-   ("No API, wire-format, or fingerprint changes."); minor releases
-   keep their `### Added` entries.
+   `0.1.0`) untouched. Maintenance-only patch releases get one
+   maintenance line
+   ("No API, wire-format, or fingerprint changes."); additive `0.x`
+   patches list their `### Added` / `### Changed` bullets like a minor,
+   and minor releases keep their `### Added` entries.
 4. `SPEC.md` (minor-bump only):
    - Title line: `# schema-seal — Spec vX.Y.Z`.
    - Series references in §7 (deferred design) and §9 (key management):
@@ -77,6 +79,8 @@ be skipped on patches (applying them on a patch would corrupt
 ```sh
 cargo test --workspace --all-targets --all-features
 cargo test --workspace --doc --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo fmt --check
 grep -rn '"0\.' README.md
 grep -rnE '0\.[0-9]+\.x|Spec v0\.' SPEC.md SECURITY.md

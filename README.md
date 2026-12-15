@@ -175,6 +175,59 @@ Rendering and inspection: `schema_to_markdown` and `schema_to_svg`
 produce docs-only output from a verified schema. See
 `examples/schema_to_svg.rs` and the `docs.rs` entries for `renderers`.
 
+## Runtime value validation
+
+Schemas gate evolution (`diff` / `require_backward_compatible`);
+`schema_seal::validate` gates data. It checks a `serde_json::Value`
+against the code-derived `TableSchema`: every non-nullable column present,
+JSON types matching `LogicalType`, nested `Table`s recursed, `List`
+elements each checked (null elements rejected). Schemas with duplicate
+column names at any level are rejected before any value is checked.
+
+Two modes share one walker (`ValidationMode`):
+
+- Open (`validate_json_against_schema`): readers ignore unknown keys, so
+  old binaries keep parsing newer artifacts.
+- Strict (`validate_json_against_schema_strict`): writers and
+  struct-conformance tests reject undeclared keys, so adding a struct
+  field without updating the schema fails immediately. Depth is capped at
+  `MAX_NESTING_DEPTH`, matching the seal-time bound.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use schema_seal::{ColumnSpec, LogicalType, TableSchema};
+
+let spec = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: None,
+    order_significant: true,
+    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
+};
+
+let body = serde_json::json!({"id": "a"});
+schema_seal::validate::validate_json_against_schema(&spec, &body)?;
+schema_seal::validate::validate_json_against_schema_strict(&spec, &body)?;
+
+// Readers tolerate the new key; writers fail on it.
+let drifted = serde_json::json!({"id": "a", "sneaky": 1});
+schema_seal::validate::validate_json_against_schema(&spec, &drifted)?;
+assert!(schema_seal::validate::validate_json_against_schema_strict(&spec, &drifted).is_err());
+
+// Struct-conformance tests get the strict check in one call (the spec
+// itself is validated first, so unsealable schemas fail here too).
+#[derive(serde::Serialize)]
+struct Row { id: String }
+schema_seal::testing::assert_struct_conforms(&spec, &Row { id: "a".into() });
+# Ok(())
+# }
+```
+
+The explicit-mode entry points (`validate_json_against_schema_with_mode`,
+`validate_column_with_mode`, `validate_logical_type_with_mode`) take a
+`ValidationMode` directly; the `validate_column*` / `validate_logical_type*`
+pairs cover single columns and nested values.
+
 ## Backward-compatibility enforcement
 
 A new reader must always read every older version in the chain

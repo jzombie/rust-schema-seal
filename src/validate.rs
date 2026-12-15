@@ -22,6 +22,16 @@
 //!   against `element` (null elements are rejected; nullability is a
 //!   column-level property, not an element-level one).
 //!
+//! Directional split ([`ValidationMode`]): readers use
+//! [`validate_json_against_schema`] ([`ValidationMode::Open`], unknown keys
+//! ignored so old binaries keep parsing newer artifacts); writers and
+//! struct-conformance tests use [`validate_json_against_schema_strict`]
+//! ([`ValidationMode::Strict`], undeclared keys fail, so adding a struct
+//! field without updating the [`TableSchema`] fails immediately). Both
+//! modes share one single-pass walker - strict adds an `O(1)` matched-key
+//! count per object, with the linear extra-key search running only on the
+//! cold error path.
+//!
 //! Recursion depth is capped at [`MAX_NESTING_DEPTH`]: `List` and `Table`
 //! levels each count as one unit, matching the seal-time validation bound,
 //! so validated values can never nest deeper than a sealed lockfile.
@@ -30,6 +40,11 @@
 //! [`MAX_NESTING_DEPTH`]: crate::MAX_NESTING_DEPTH
 //! [`diff`]: crate::diff
 //! [`require_backward_compatible`]: crate::require_backward_compatible
+//! [`ValidationMode`]: crate::validate::ValidationMode
+//! [`ValidationMode::Open`]: crate::validate::ValidationMode::Open
+//! [`ValidationMode::Strict`]: crate::validate::ValidationMode::Strict
+//! [`validate_json_against_schema`]: crate::validate::validate_json_against_schema
+//! [`validate_json_against_schema_strict`]: crate::validate::validate_json_against_schema_strict
 
 use crate::{ColumnSpec, LogicalType, TableSchema};
 
@@ -48,15 +63,76 @@ impl std::fmt::Display for ValidationFailure {
 
 impl std::error::Error for ValidationFailure {}
 
-/// Validate a runtime JSON value against a spec.
+/// Directional validation mode: the read/write split every consumer needs.
+///
+/// * [`ValidationMode::Open`] - readers ignore unknown keys, so old
+///   binaries keep parsing newer artifacts and unmigrated logs.
+/// * [`ValidationMode::Strict`] - writers and struct-conformance tests
+///   reject undeclared keys, so adding a struct field without updating
+///   the [`TableSchema`] fails immediately.
+///
+/// Both modes share one single-pass walker; strict adds an `O(1)`
+/// matched-key count per object, with the linear extra-key search running
+/// only on the cold error path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationMode {
+    Open,
+    Strict,
+}
+
+/// Validate a runtime JSON value against a spec (open-world: extra object
+/// fields allowed - forward-compatible readers ignore what they don't know).
 pub fn validate_json_against_schema(
     spec: &TableSchema,
     value: &serde_json::Value,
 ) -> Result<(), ValidationFailure> {
+    validate_with_mode(spec, value, ValidationMode::Open)
+}
+
+/// Validate a runtime JSON value against a spec (closed-world: any JSON
+/// object key not declared in the spec fails, recursed through nested
+/// `Table`s and `List`s of tables).
+///
+/// Write paths and `#[derive(Serialize)]` struct-conformance tests call
+/// this, never the open-world validator directly.
+pub fn validate_json_against_schema_strict(
+    spec: &TableSchema,
+    value: &serde_json::Value,
+) -> Result<(), ValidationFailure> {
+    validate_with_mode(spec, value, ValidationMode::Strict)
+}
+
+/// Validate a runtime JSON value against a spec with an explicit
+/// [`ValidationMode`]: [`ValidationMode::Open`] behaves like
+/// [`validate_json_against_schema`], [`ValidationMode::Strict`] behaves like
+/// [`validate_json_against_schema_strict`]. This is the sole public
+/// top-level mode-parameterized entry point (matching
+/// [`validate_column_with_mode`] and [`validate_logical_type_with_mode`]).
+pub fn validate_json_against_schema_with_mode(
+    spec: &TableSchema,
+    value: &serde_json::Value,
+    mode: ValidationMode,
+) -> Result<(), ValidationFailure> {
+    validate_with_mode(spec, value, mode)
+}
+
+/// Top-level walker shared by the mode-parameterized entry point above and
+/// the open/strict wrappers below.
+fn validate_with_mode(
+    spec: &TableSchema,
+    value: &serde_json::Value,
+    mode: ValidationMode,
+) -> Result<(), ValidationFailure> {
+    // Reject duplicate top-level names before `matched_keys < obj.len()` is
+    // trusted: duplicates would let one JSON key satisfy two loop
+    // iterations and mask an undeclared key in strict mode.
+    check_unique_columns(&spec.id, &spec.columns)?;
+    // Deterministic in both modes: non-objects fail here, never silently.
     let obj = value.as_object().ok_or_else(|| ValidationFailure {
         path: spec.id.clone(),
         message: "top level must be a JSON object".into(),
     })?;
+    let mut matched_keys = 0usize;
     for col in &spec.columns {
         // Schema-depth gate runs once per top-level column over the type
         // alone (iterative, capped): over-deep schemas fail even when the
@@ -64,26 +140,68 @@ pub fn validate_json_against_schema(
         // Call the `_depth` worker directly: `validate_column` would repeat
         // the same schema walk.
         check_schema_depth(&format!("{}.{}", spec.id, col.name), &col.logical_type)?;
-        validate_column_depth(&spec.id, col, obj.get(&col.name), 0)?;
+        let slot = obj.get(&col.name);
+        if slot.is_some() {
+            matched_keys += 1;
+        }
+        validate_column_with_mode_depth(&spec.id, col, slot, mode, 0)?;
+    }
+    if mode == ValidationMode::Strict && matched_keys < obj.len() {
+        // Hot path (`matched_keys == obj.len()`) already proved zero extra
+        // keys with one integer comparison and zero allocations. This cold
+        // path only locates the first offender for the error message.
+        let extra = obj
+            .keys()
+            .find(|k| !spec.columns.iter().any(|c| &c.name == *k));
+        if let Some(key) = extra {
+            return Err(ValidationFailure {
+                path: format!("{}.{key}", spec.id),
+                message: "undeclared field (add it to the schema and bump the version)".into(),
+            });
+        }
     }
     Ok(())
 }
 
-/// Nullability preamble + dispatch shared by top-level and nested columns.
+/// Nullability preamble + dispatch shared by top-level and nested columns
+/// (open-world).
 pub fn validate_column(
     spec_id: &str,
     col: &ColumnSpec,
     slot: Option<&serde_json::Value>,
 ) -> Result<(), ValidationFailure> {
-    let ctx = format!("{spec_id}.{}", col.name);
-    check_schema_depth(&ctx, &col.logical_type)?;
-    validate_column_depth(spec_id, col, slot, 0)
+    validate_column_with_mode(spec_id, col, slot, ValidationMode::Open)
 }
 
-fn validate_column_depth(
+/// Nullability preamble + dispatch shared by top-level and nested columns
+/// (closed-world: undeclared keys fail).
+pub fn validate_column_strict(
     spec_id: &str,
     col: &ColumnSpec,
     slot: Option<&serde_json::Value>,
+) -> Result<(), ValidationFailure> {
+    validate_column_with_mode(spec_id, col, slot, ValidationMode::Strict)
+}
+
+/// Nullability preamble + dispatch with an explicit [`ValidationMode`].
+/// Public so [`ValidationMode`] is usable by callers; wraps the depth
+/// worker at `depth = 0` after the one-time `check_schema_depth` gate.
+pub fn validate_column_with_mode(
+    spec_id: &str,
+    col: &ColumnSpec,
+    slot: Option<&serde_json::Value>,
+    mode: ValidationMode,
+) -> Result<(), ValidationFailure> {
+    let ctx = format!("{spec_id}.{}", col.name);
+    check_schema_depth(&ctx, &col.logical_type)?;
+    validate_column_with_mode_depth(spec_id, col, slot, mode, 0)
+}
+
+fn validate_column_with_mode_depth(
+    spec_id: &str,
+    col: &ColumnSpec,
+    slot: Option<&serde_json::Value>,
+    mode: ValidationMode,
     depth: usize,
 ) -> Result<(), ValidationFailure> {
     let ctx = format!("{spec_id}.{}", col.name);
@@ -105,18 +223,70 @@ fn validate_column_depth(
             message: "null for non-nullable field".into(),
         });
     }
-    validate_logical_type_depth(&ctx, &col.logical_type, v, depth)
+    validate_logical_type_with_mode_depth(&ctx, &col.logical_type, v, mode, depth)
 }
 
-/// JSON-type check for one scalar or nested table value.
+/// JSON-type check for one scalar or nested table value (open-world).
 /// Non-null; nullability is handled by [`validate_column`].
 pub fn validate_logical_type(
     ctx: &str,
     lt: &LogicalType,
     v: &serde_json::Value,
 ) -> Result<(), ValidationFailure> {
+    validate_logical_type_with_mode(ctx, lt, v, ValidationMode::Open)
+}
+
+/// JSON-type check for one scalar or nested table value (closed-world).
+/// Non-null; nullability is handled by [`validate_column_strict`].
+pub fn validate_logical_type_strict(
+    ctx: &str,
+    lt: &LogicalType,
+    v: &serde_json::Value,
+) -> Result<(), ValidationFailure> {
+    validate_logical_type_with_mode(ctx, lt, v, ValidationMode::Strict)
+}
+
+/// JSON-type check with an explicit [`ValidationMode`]. Public so
+/// [`ValidationMode`] is usable by callers; wraps the depth worker at
+/// `depth = 0` after the one-time `check_schema_depth` gate.
+pub fn validate_logical_type_with_mode(
+    ctx: &str,
+    lt: &LogicalType,
+    v: &serde_json::Value,
+    mode: ValidationMode,
+) -> Result<(), ValidationFailure> {
     check_schema_depth(ctx, lt)?;
-    validate_logical_type_depth(ctx, lt, v, 0)
+    validate_logical_type_with_mode_depth(ctx, lt, v, mode, 0)
+}
+
+/// Per-level column-name uniqueness gate: strict mode trusts
+/// `matched_keys < obj.len()`, which holds only when names are pairwise
+/// distinct. Runs once per validation entry point (O(schema)); the hot
+/// per-value walk never re-checks.
+fn check_unique_columns(ctx: &str, cols: &[ColumnSpec]) -> Result<(), ValidationFailure> {
+    if cols.len() <= 32 {
+        for (i, a) in cols.iter().enumerate() {
+            for b in &cols[..i] {
+                if a.name == b.name {
+                    return Err(ValidationFailure {
+                        path: ctx.into(),
+                        message: format!("duplicate column name `{}`", a.name),
+                    });
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(cols.len());
+    for c in cols {
+        if !seen.insert(c.name.as_str()) {
+            return Err(ValidationFailure {
+                path: ctx.into(),
+                message: format!("duplicate column name `{}`", c.name),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Iterative schema-depth gate: heap-stack walk over `List`/`Table`
@@ -154,20 +324,64 @@ fn check_schema_depth(ctx: &str, lt: &LogicalType) -> Result<(), ValidationFailu
                         ),
                     });
                 }
+                // Uniqueness per table level, once per entry point: keeps
+                // `matched_keys < obj.len()` sound in strict mode without
+                // paying per value.
+                check_unique_columns(ctx, fields)?;
                 for f in fields {
                     stack.push((&f.logical_type, next));
                 }
             }
-            _ => {}
+            // Leaf scalars carry no nesting: enumerated exhaustively (no
+            // wildcard) so a future composite `LogicalType` variant fails
+            // to compile here until depth handling is defined for it.
+            LogicalType::Null
+            | LogicalType::Boolean
+            | LogicalType::Int8
+            | LogicalType::Int16
+            | LogicalType::Int32
+            | LogicalType::Int64
+            | LogicalType::UInt8
+            | LogicalType::UInt16
+            | LogicalType::UInt32
+            | LogicalType::UInt64
+            | LogicalType::Float16
+            | LogicalType::Float32
+            | LogicalType::Float64
+            | LogicalType::Decimal128 { .. }
+            | LogicalType::Decimal256 { .. }
+            | LogicalType::Utf8
+            | LogicalType::LargeUtf8
+            | LogicalType::Binary
+            | LogicalType::LargeBinary
+            | LogicalType::Date32
+            | LogicalType::Date64
+            | LogicalType::Time32Seconds
+            | LogicalType::Time32Millis
+            | LogicalType::Time64Micros
+            | LogicalType::Time64Nanos
+            | LogicalType::TimestampSecondsUtc
+            | LogicalType::TimestampMillisUtc
+            | LogicalType::TimestampMicrosUtc
+            | LogicalType::TimestampNanosUtc
+            | LogicalType::DurationSeconds
+            | LogicalType::DurationMillis
+            | LogicalType::DurationMicros
+            | LogicalType::DurationNanos
+            | LogicalType::IntervalYearMonth
+            | LogicalType::IntervalDayTime
+            | LogicalType::IntervalMonthDayNano
+            | LogicalType::Custom { .. } => {}
         }
     }
     Ok(())
 }
 
-fn validate_logical_type_depth(
+fn validate_logical_type_with_mode_depth(
     ctx: &str,
     lt: &LogicalType,
     v: &serde_json::Value,
+    mode: ValidationMode,
     depth: usize,
 ) -> Result<(), ValidationFailure> {
     if depth > crate::MAX_NESTING_DEPTH {
@@ -311,7 +525,13 @@ fn validate_logical_type_depth(
                         message: "null list element".into(),
                     });
                 }
-                validate_logical_type_depth(&format!("{ctx}[{i}]"), element, item, next_depth)?;
+                validate_logical_type_with_mode_depth(
+                    &format!("{ctx}[{i}]"),
+                    element,
+                    item,
+                    mode,
+                    next_depth,
+                )?;
             }
             Ok(())
         }
@@ -326,11 +546,28 @@ fn validate_logical_type_depth(
                     ),
                 });
             }
+            // Deterministic in both modes: non-objects fail here, so the
+            // strict extra-key check below never runs on a mistyped value.
             let obj = v
                 .as_object()
                 .ok_or_else(|| err("expected JSON object (table)"))?;
+            let mut matched_keys = 0usize;
             for f in fields {
-                validate_column_depth(ctx, f, obj.get(&f.name), next_depth)?;
+                let slot = obj.get(&f.name);
+                if slot.is_some() {
+                    matched_keys += 1;
+                }
+                validate_column_with_mode_depth(ctx, f, slot, mode, next_depth)?;
+            }
+            if mode == ValidationMode::Strict && matched_keys < obj.len() {
+                let extra = obj.keys().find(|k| !fields.iter().any(|c| &c.name == *k));
+                if let Some(key) = extra {
+                    return Err(ValidationFailure {
+                        path: format!("{ctx}.{key}"),
+                        message: "undeclared field (add it to the schema and bump the version)"
+                            .into(),
+                    });
+                }
             }
             Ok(())
         }
@@ -484,10 +721,11 @@ mod tests {
         // container-entry `next_depth` guards are unreachable through the
         // public API (the iterative gate fires first), so exercise them
         // directly with forced depths.
-        let err = validate_logical_type_depth(
+        let err = validate_logical_type_with_mode_depth(
             "t",
             &LogicalType::Utf8,
             &serde_json::json!("x"),
+            ValidationMode::Open,
             crate::MAX_NESTING_DEPTH + 1,
         )
         .expect_err("entry guard must fire");
@@ -495,10 +733,11 @@ mod tests {
         let list = LogicalType::List {
             element: Box::new(LogicalType::Utf8),
         };
-        let err = validate_logical_type_depth(
+        let err = validate_logical_type_with_mode_depth(
             "t",
             &list,
             &serde_json::json!([]),
+            ValidationMode::Open,
             crate::MAX_NESTING_DEPTH,
         )
         .expect_err("list guard must fire");
@@ -506,10 +745,11 @@ mod tests {
         let table = LogicalType::Table {
             fields: vec![col("x", LogicalType::Utf8, false)],
         };
-        let err = validate_logical_type_depth(
+        let err = validate_logical_type_with_mode_depth(
             "t",
             &table,
             &serde_json::json!({}),
+            ValidationMode::Open,
             crate::MAX_NESTING_DEPTH,
         )
         .expect_err("table guard must fire");
@@ -654,5 +894,162 @@ mod tests {
             validate_json_against_schema(&spec, &serde_json::json!({"tags": ["a", null]})).is_err()
         );
         assert!(validate_json_against_schema(&spec, &serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn strict_rejects_undeclared_keys_everywhere() {
+        // Clean values pass in both modes.
+        let clean = serde_json::json!({
+            "id": "a", "n": 3, "flag": true, "small": -5, "sub": {"x": "y"},
+        });
+        validate_json_against_schema(&spec(), &clean).unwrap();
+        validate_json_against_schema_strict(&spec(), &clean).unwrap();
+        // Top-level extra: open allows, strict fails.
+        let mut extra = clean.clone();
+        extra["brand_new"] = serde_json::json!("leak");
+        validate_json_against_schema(&spec(), &extra).unwrap();
+        let err = validate_json_against_schema_strict(&spec(), &extra)
+            .expect_err("top-level extra must fail strict");
+        assert_eq!(err.path, "demo.brand_new", "{err}");
+        // Nested table extra carries the nested path.
+        let mut nested = clean.clone();
+        nested["sub"]["sneaky"] = serde_json::json!(1);
+        validate_json_against_schema(&spec(), &nested).unwrap();
+        let err = validate_json_against_schema_strict(&spec(), &nested)
+            .expect_err("nested extra must fail strict");
+        assert_eq!(err.path, "demo.sub.sneaky", "{err}");
+        // Open-world type errors still fail identically in strict mode:
+        // strict is open plus extra-key rejection, not a replacement.
+        let mut mistyped = clean.clone();
+        mistyped["n"] = serde_json::json!("three");
+        assert!(validate_json_against_schema_strict(&spec(), &mistyped).is_err());
+        let mut missing = clean.clone();
+        missing.as_object_mut().unwrap().remove("n");
+        assert!(validate_json_against_schema_strict(&spec(), &missing).is_err());
+    }
+
+    #[test]
+    fn strict_list_of_tables_reports_indexed_paths() {
+        let spec = TableSchema {
+            id: "l".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec {
+                name: "items".into(),
+                logical_type: LogicalType::List {
+                    element: Box::new(LogicalType::Table {
+                        fields: vec![col("k", LogicalType::Utf8, false)],
+                    }),
+                },
+                nullable: false,
+                description: None,
+                attrs: BTreeMap::new(),
+            }],
+        };
+        let clean = serde_json::json!({"items": [{"k": "a"}, {"k": "b"}]});
+        validate_json_against_schema_strict(&spec, &clean).unwrap();
+        let bad = serde_json::json!({"items": [{"k": "a"}, {"k": "b", "sneaky": 1}]});
+        validate_json_against_schema(&spec, &bad).unwrap();
+        let err = validate_json_against_schema_strict(&spec, &bad)
+            .expect_err("indexed extra must fail strict");
+        assert_eq!(err.path, "l.items[1].sneaky", "{err}");
+    }
+
+    #[test]
+    fn strict_non_objects_fail_deterministically() {
+        // Non-object top level and non-object table values fail in both
+        // modes without reaching the extra-key check.
+        assert!(validate_json_against_schema_strict(&spec(), &serde_json::json!([1])).is_err());
+        let t = LogicalType::Table {
+            fields: vec![col("x", LogicalType::Utf8, false)],
+        };
+        assert!(validate_logical_type_strict("t", &t, &serde_json::json!([1])).is_err());
+        validate_logical_type_strict("t", &LogicalType::Utf8, &serde_json::json!("a")).unwrap();
+        let c = col("c", LogicalType::Utf8, false);
+        assert!(validate_column_strict("s", &c, None).is_err());
+        assert!(validate_column_strict("s", &c, Some(&serde_json::Value::Null)).is_err());
+    }
+
+    #[test]
+    fn with_mode_entry_points_are_public_and_consistent() {
+        let clean = serde_json::json!({
+            "id": "a", "n": 3, "flag": true, "small": -5, "sub": {"x": "y"},
+        });
+        let extra = serde_json::json!({
+            "id": "a", "n": 3, "flag": true, "small": -5,
+            "sub": {"x": "y"}, "brand_new": "leak",
+        });
+        validate_json_against_schema_with_mode(&spec(), &clean, ValidationMode::Open).unwrap();
+        validate_json_against_schema_with_mode(&spec(), &clean, ValidationMode::Strict).unwrap();
+        validate_with_mode(&spec(), &clean, ValidationMode::Strict).unwrap();
+        assert!(
+            validate_json_against_schema_with_mode(&spec(), &extra, ValidationMode::Strict)
+                .is_err()
+        );
+        validate_json_against_schema_with_mode(&spec(), &extra, ValidationMode::Open).unwrap();
+        let c = col("c", LogicalType::Utf8, false);
+        validate_column_with_mode(
+            "s",
+            &c,
+            Some(&serde_json::json!("a")),
+            ValidationMode::Strict,
+        )
+        .unwrap();
+        assert!(validate_logical_type_with_mode(
+            "t",
+            &LogicalType::Utf8,
+            &serde_json::json!("a"),
+            ValidationMode::Strict
+        )
+        .is_ok());
+        assert!(validate_logical_type_with_mode(
+            "t",
+            &LogicalType::Utf8,
+            &serde_json::json!(1),
+            ValidationMode::Strict
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn strict_rejects_duplicate_columns_masking_undeclared_keys() {
+        // Two declarations of "a" must not let "a" count twice and hide
+        // "sneaky" from the `matched_keys < obj.len()` check.
+        let dup = TableSchema {
+            id: "d".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![
+                col("a", LogicalType::Utf8, false),
+                col("a", LogicalType::Utf8, false),
+            ],
+        };
+        let masked = serde_json::json!({"a": "x", "sneaky": 1});
+        let err = validate_json_against_schema_strict(&dup, &masked)
+            .expect_err("duplicate columns must fail, never mask undeclared keys");
+        assert!(err.message.contains("duplicate"), "{err}");
+        assert!(
+            validate_json_against_schema_with_mode(&dup, &masked, ValidationMode::Strict).is_err()
+        );
+        // Nested duplicate field names fail through the strict table path.
+        let nested_dup = LogicalType::Table {
+            fields: vec![
+                col("x", LogicalType::Utf8, false),
+                col("x", LogicalType::Utf8, false),
+            ],
+        };
+        let nested_masked = serde_json::json!({"x": "y", "sneaky": 1});
+        let err = validate_logical_type_strict("t", &nested_dup, &nested_masked)
+            .expect_err("nested duplicates must fail, never mask undeclared keys");
+        assert!(err.message.contains("duplicate"), "{err}");
+        assert!(validate_logical_type_with_mode(
+            "t",
+            &nested_dup,
+            &nested_masked,
+            ValidationMode::Strict
+        )
+        .is_err());
     }
 }

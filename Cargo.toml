@@ -1,6 +1,6 @@
 [package]
 name = "schema-seal"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
 edition = "2021"
 rust-version = "1.88"

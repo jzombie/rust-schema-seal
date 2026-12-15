@@ -16,9 +16,9 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 
 ```toml
 [dependencies]
-schema-seal = "0.1"
+schema-seal = "0.2"
 # Optional Arrow converter (`to_arrow_schema`); core stays arrow-free by default.
-# schema-seal = { version = "0.1", features = ["arrow"] }
+# schema-seal = { version = "0.2", features = ["arrow"] }
 ```
 
 Sealing needs no extra key crate: key types are re-exported as

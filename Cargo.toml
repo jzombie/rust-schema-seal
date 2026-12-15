@@ -1,6 +1,6 @@
 [package]
 name = "schema-seal"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
 edition = "2021"
 rust-version = "1.88"
@@ -9,6 +9,7 @@ documentation = "https://docs.rs/schema-seal"
 repository = "https://github.com/jzombie/rust-schema-seal"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+exclude = [".github/", "AGENTS.md"]
 keywords = ["schema", "versioning", "ed25519", "lockfile", "compatibility"]
 categories = ["cryptography", "data-structures", "development-tools"]
 

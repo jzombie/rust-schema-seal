@@ -1,7 +1,7 @@
-# schema-seal — Spec v0.1.1
+# schema-seal — Spec v0.2.0
 
 Normative wire specification for versioned, Ed25519-sealed tabular
-`TableSchema` definitions (nested struct columns and custom scalar types).
+`TableSchema` definitions (nested struct columns, homogeneous lists, and custom scalar types).
 Generic core: no Arrow/Parquet dependency in the lockfile.
 
 ## 0. Conventions
@@ -342,7 +342,7 @@ current schemas.
 
 ## 7. Future patterns (Non-Normative)
 
-> Deferred design: the `0.1.x` series ships only the concrete `TableSchema` lockfile.
+> Deferred design: the `0.2.x` series ships only the concrete `TableSchema` lockfile.
 > The notes below are not implemented.
 
 Anything implementing `canonical_bytes() -> Vec<u8>` could get the same
@@ -422,7 +422,7 @@ Threat model (see `SECURITY.md` for reporting):
   existence prior to a UTC instant requires external RFC 3161 notarization
   or a witnessed transparency log.
 * Key compromise and cross-protocol replay: lifecycle follows
-  active / retired / revoked states. The `0.1.x` series uses a single key without role
+  active / retired / revoked states. The `0.2.x` series uses a single key without role
   separation or thresholds and no PAE-style prefix. Private keys MUST stay
   out of repos, keys MUST NOT be reused across protocols, compromised keys
   MUST be marked `revoked`, and semantic changes (for example

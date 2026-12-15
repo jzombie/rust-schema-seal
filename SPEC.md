@@ -1,7 +1,7 @@
-# schema-seal — Spec v0.1.1
+# schema-seal — Spec v0.2.0
 
 Normative wire specification for versioned, Ed25519-sealed tabular
-`TableSchema` definitions (nested struct columns and custom scalar types).
+`TableSchema` definitions (nested struct columns, homogeneous lists, and custom scalar types).
 Generic core: no Arrow/Parquet dependency in the lockfile.
 
 ## 0. Conventions
@@ -67,7 +67,7 @@ Identifiers use the prose form `TableSchema`, `ColumnSpec`, `SealedFile`.
   recency.
   Authentication boundary: the following objects MUST reject unknown fields
   (`deny_unknown_fields`): `TableSchema`, `ColumnSpec`, every `LogicalType`
-  struct variant (`Decimal128`, `Decimal256`, `Custom`, `Table`), `Seal`,
+  struct variant (`Decimal128`, `Decimal256`, `Custom`, `Table`, `List`), `Seal`,
   `TrustManifest`, and `TrustedKey`. `metadata` and the top-level
   `SealedFile` wrapper MUST stay open for unsigned extensions.
   Deserializers MUST reject duplicate JSON object keys in every signed
@@ -110,13 +110,13 @@ Example: `schemas/tenk_raw.v1.sealed.json`, `trusted_keys/a1b2c3d4e5f60718.pub.h
 for posterity. No wall-clock dates in `schema` content itself, so the
 fingerprint is a pure function of the logical contract.
 
-## 3. Logical types (broad scalar base + nested tables)
+## 3. Logical types (broad scalar base + nested tables + lists)
 
 `null | boolean | int8/16/32/64 | uint8/16/32/64 | float16/32/64 |
 decimal128(p,s) | decimal256(p,s) | utf8 | large_utf8 | binary |
 large_binary | date32/64 | time32_seconds/millis | time64_micros/nanos |
 timestamp_seconds/millis/micros/nanos_utc | duration_seconds/millis/micros/nanos |
-interval_year_month/day_time/month_day_nano | table(fields)`
+interval_year_month/day_time/month_day_nano | table(fields) | list(element)`
 
 ### Wire forms
 
@@ -128,9 +128,12 @@ interval_year_month/day_time/month_day_nano | table(fields)`
 | `Custom { name }` | `{"custom":{"name":"cik"}}` |
 | `Custom { name, params }` | `{"custom":{"name":"cik","params":{"digits":"10"}}}` |
 | `Table { fields }` | `{"table":{"fields":[{"name":"city","logical_type":"utf8","nullable":false}]}}` |
+| `List { element }` | `{"list":{"element":"utf8"}}` |
 
-A column holds exactly one struct record (single-row `Struct` semantics,
-never a list of rows).
+A `Table` column holds exactly one struct record (single-row `Struct`
+semantics, never a list of rows). A `List` column holds an ordered JSON
+array whose items all share the `element` type; JSON `null` items are
+rejected and element nullability is not modeled.
 
 ### Omission rules
 
@@ -141,7 +144,7 @@ omitted from canonical bytes.
 
 * `Custom` names MUST match `^[a-z0-9_]+$` (non-empty lowercase ASCII
   alphanumeric/underscore) and MUST NOT collide with any built-in scalar
-  type name or tagged variant key (`custom`, `table`, `decimal128`,
+  type name or tagged variant key (`custom`, `table`, `list`, `decimal128`,
   `decimal256`).
 * Decimal bounds (1:1 Arrow mapping): Decimal128 precision `1..=38`, scale
   `-38..=precision`; Decimal256 precision `1..=76`, scale
@@ -149,7 +152,9 @@ omitted from canonical bytes.
 * Every nested `fields` list MUST be non-empty with clean (non-empty, no
   leading/trailing whitespace) unique names per
   level, at most `MAX_NESTING_DEPTH = 16` deep; nested field order is
-  significant (`Struct` semantics). Depth 16 nests at most
+  significant (`Struct` semantics). `List` levels interleave freely
+  (`list` inside `list`, `table` inside `list` and vice versa), each
+  counting as one depth unit. Depth 16 nests at most
   `4 + 4*16 + 3 = 71` JSON containers, below `serde_json`'s default
   recursion limit of 128, so every sealed lockfile parses back.
 
@@ -158,8 +163,9 @@ checks structure only.
 
 ### Evolution
 
-Any difference inside nested `fields` is a conservative `Major` reported
-with its exact nested path; see §4 for the top-level rules.
+Any difference inside nested `fields` or `list` elements is a
+conservative `Major` reported with its exact nested path; see §4 for the
+top-level rules.
 Adding a variant is a crate-minor change; existing variants never change
 serialization, so old seals keep verifying.
 Callers map to backends (non-normative guidance; wire rules above are
@@ -199,8 +205,8 @@ adaptation are operator guidance the crate cannot enforce at seal time
 `false→true`, new `id` for semantic breaks even when `diff` reports
 `Minor`).
 
-Four sharp edges (structural `diff` limits; inside nested `Table` fields,
-every difference is `Major`):
+Four sharp edges (structural `diff` limits; inside nested `Table` fields
+and `List` elements, every difference is `Major`):
 
 * Top-level `nullable: false -> true` is `Minor` (backward-only, not
   forward): old readers typed as non-optional fail on new nulls, and readers
@@ -236,8 +242,8 @@ classify as `Major` in `diff()`;
 `InvalidSchema`/`BadType` (custom/decimal bounds are seal-time-only and
 enforced there, not in `diff()`).
 
-Compatibility matrix (exhaustive; nested `table` differences are always
-`Major` at any depth):
+Compatibility matrix (exhaustive; nested `table`/`list` differences are
+always `Major` at any depth):
 
 | Change | `order_significant: true` on either side | both sides `false` |
 | --- | --- | --- |
@@ -336,7 +342,7 @@ current schemas.
 
 ## 7. Future patterns (Non-Normative)
 
-> Deferred design: the `0.1.x` series ships only the concrete `TableSchema` lockfile.
+> Deferred design: the `0.2.x` series ships only the concrete `TableSchema` lockfile.
 > The notes below are not implemented.
 
 Anything implementing `canonical_bytes() -> Vec<u8>` could get the same
@@ -416,7 +422,7 @@ Threat model (see `SECURITY.md` for reporting):
   existence prior to a UTC instant requires external RFC 3161 notarization
   or a witnessed transparency log.
 * Key compromise and cross-protocol replay: lifecycle follows
-  active / retired / revoked states. The `0.1.x` series uses a single key without role
+  active / retired / revoked states. The `0.2.x` series uses a single key without role
   separation or thresholds and no PAE-style prefix. Private keys MUST stay
   out of repos, keys MUST NOT be reused across protocols, compromised keys
   MUST be marked `revoked`, and semantic changes (for example

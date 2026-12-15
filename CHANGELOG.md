@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- `LogicalType::List { element }` (`{"list":{"element":...}}`, crate-minor:
+  existing canonical bytes unchanged): homogeneous JSON arrays, nestable with
+  `Table` up to `MAX_NESTING_DEPTH`. Element differences are `Major` like
+  nested fields. Maps to Arrow `List`, validates via new `validate` module
+  (`validate_json_against_schema` for read/write-path data checks).
+- `schema_seal::validate`: runtime `serde_json::Value`-against-`TableSchema`
+  checking (nullability preamble + range-checked scalars + nested recursion),
+  so downstream repos share one validator instead of copy-pasting.
+- Re-exported `SigningKey` / `VerifyingKey` (no downstream `ed25519-dalek`
+  dep) and a `schema-seal` CLI (`keygen`/`seal`/`seal-next`/`verify`/
+  `verify-chain`/`diff`/`fingerprint`) plus `testing::check_lock`.
+
 ## [0.1.1] - 2026-12-14
 
 Maintenance release. No API, wire-format, or fingerprint changes.

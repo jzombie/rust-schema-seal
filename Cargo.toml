@@ -1,14 +1,15 @@
 [package]
 name = "schema-seal"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
 edition = "2021"
 rust-version = "1.88"
-description = "Canonical schema lock + Ed25519 seal for enforced, git-committable versioning"
+description = "Fail CI on schema drift or breaking changes: git-committable locks with fingerprints and compat gates."
 documentation = "https://docs.rs/schema-seal"
 repository = "https://github.com/jzombie/rust-schema-seal"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+exclude = [".github/", "AGENTS.md"]
 keywords = ["schema", "versioning", "ed25519", "lockfile", "compatibility"]
 categories = ["cryptography", "data-structures", "development-tools"]
 
@@ -16,18 +17,29 @@ categories = ["cryptography", "data-structures", "development-tools"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[[bin]]
+name = "schema-seal"
+path = "src/bin/schema-seal.rs"
+required-features = ["cli"]
+
 [features]
 default = []
 # Reusable `LogicalType -> arrow-schema` mapping (see `src/arrow_mapping.rs`).
 # Default-off so the core stays `arrow-rs`-free and lockfiles stay stable
 # across `arrow-rs` upgrades. Enable with `--features arrow`.
 arrow = ["dep:arrow-schema"]
+# Standalone `schema-seal` CLI (`keygen`, `seal`, `verify`, ...). The library
+# itself never needs an RNG or an arg parser; only the binary does
+# (`keygen` needs randomness, every subcommand needs `clap`).
+cli = ["dep:rand", "dep:clap"]
 
 [dependencies]
 arrow-schema = { version = "60", optional = true }
 base64 = "0.23"
+clap = { version = "4", features = ["derive"], optional = true }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 hex = "0.4"
+rand = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -37,6 +49,10 @@ thiserror = "2"
 arrow = "60"
 parquet = "60"
 rand = "0.10"
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [[example]]
 name = "parquet_roundtrip"

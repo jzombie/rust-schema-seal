@@ -291,38 +291,9 @@ fn run() -> Result<(), String> {
             };
             // Optional pinning: expected schema, or version plus fingerprint.
             // Clap already rejects `--schema` combined with pins and a lone
-            // pin without its partner; re-check here so library callers of
-            // `run` logic keep the same fail-closed messages.
-            match (schema_src, pin_version, pin_fingerprint) {
-                (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-                    return Err(
-                        "verify: --schema cannot be combined with --pin-version/--pin-fingerprint"
-                            .into(),
-                    );
-                }
-                (None, Some(_), None) | (None, None, Some(_)) => {
-                    return Err(
-                        "verify: --pin-version and --pin-fingerprint must be specified together"
-                            .into(),
-                    );
-                }
-                (Some(schema_src), None, None) => {
-                    let expected = parse_schema(&read_input(&schema_src)?)?;
-                    if verified.canonical_bytes() != expected.canonical_bytes() {
-                        return Err("verify: canonical bytes differ from --schema".into());
-                    }
-                }
-                (None, Some(v), Some(fp)) => {
-                    if verified.version.as_str() != v.as_str() || verified.fingerprint_hex() != fp {
-                        return Err(format!(
-                            "verify: pinned mismatch: expected {v}:{fp}, got {}:{}",
-                            verified.version,
-                            verified.fingerprint_hex()
-                        ));
-                    }
-                }
-                (None, None, None) => {}
-            }
+            // pin without its partner; re-check here so the fail-closed
+            // messages stay enforced even if the clap attributes change.
+            resolve_pin(schema_src, pin_version, pin_fingerprint, verified)?;
             eprintln!(
                 "ok: {} v{} fp {}",
                 verified.id,
@@ -370,5 +341,146 @@ fn run() -> Result<(), String> {
             println!("{}", schema.fingerprint_hex());
             Ok(())
         }
+    }
+}
+
+/// Pin a verified schema: either an expected schema file, a
+/// version-plus-fingerprint pair, or nothing. Both pin flags must travel
+/// together and `--schema` is exclusive with them.
+fn resolve_pin(
+    schema_src: Option<String>,
+    pin_version: Option<String>,
+    pin_fingerprint: Option<String>,
+    verified: &TableSchema,
+) -> Result<(), String> {
+    match (schema_src, pin_version, pin_fingerprint) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            Err("verify: --schema cannot be combined with --pin-version/--pin-fingerprint".into())
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            Err("verify: --pin-version and --pin-fingerprint must be specified together".into())
+        }
+        (Some(schema_src), None, None) => {
+            let expected = parse_schema(&read_input(&schema_src)?)?;
+            if verified.canonical_bytes() != expected.canonical_bytes() {
+                return Err("verify: canonical bytes differ from --schema".into());
+            }
+            Ok(())
+        }
+        (None, Some(v), Some(fp)) => {
+            if verified.version.as_str() != v.as_str() || verified.fingerprint_hex() != fp {
+                return Err(format!(
+                    "verify: pinned mismatch: expected {v}:{fp}, got {}:{}",
+                    verified.version,
+                    verified.fingerprint_hex()
+                ));
+            }
+            Ok(())
+        }
+        (None, None, None) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verified_schema() -> TableSchema {
+        serde_json::from_value(serde_json::json!({
+            "id": "pin_demo",
+            "version": "3",
+            "order_significant": true,
+            "columns": [
+                {"name": "id", "logical_type": "utf8", "nullable": false}
+            ]
+        }))
+        .expect("fixture schema parses")
+    }
+
+    fn write_schema_file(dir: &std::path::Path, name: &str, v: &serde_json::Value) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, serde_json::to_string_pretty(v).unwrap()).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("schema-seal-bin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pin_rejects_conflicting_or_partial_flags() {
+        let verified = verified_schema();
+        let err = resolve_pin(Some("s.json".into()), Some("3".into()), None, &verified)
+            .expect_err("schema plus pin must fail");
+        assert!(err.contains("cannot be combined"), "{err}");
+        let err = resolve_pin(None, Some("3".into()), None, &verified)
+            .expect_err("lone version pin must fail");
+        assert!(err.contains("must be specified together"), "{err}");
+        let err = resolve_pin(None, None, Some("ab".into()), &verified)
+            .expect_err("lone fingerprint pin must fail");
+        assert!(err.contains("must be specified together"), "{err}");
+    }
+
+    #[test]
+    fn pin_accepts_matching_schema_and_pins() {
+        let verified = verified_schema();
+        let dir = tmpdir("pinok");
+        let raw: serde_json::Value = serde_json::json!({
+            "id": "pin_demo",
+            "version": "3",
+            "order_significant": true,
+            "columns": [
+                {"name": "id", "logical_type": "utf8", "nullable": false}
+            ]
+        });
+        let path = write_schema_file(&dir, "v3.json", &raw);
+        resolve_pin(Some(path), None, None, &verified).unwrap();
+        resolve_pin(
+            None,
+            Some("3".into()),
+            Some(verified.fingerprint_hex()),
+            &verified,
+        )
+        .unwrap();
+        resolve_pin(None, None, None, &verified).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_rejects_mismatched_schema_and_pins() {
+        let verified = verified_schema();
+        let dir = tmpdir("pinbad");
+        let other: serde_json::Value = serde_json::json!({
+            "id": "pin_demo",
+            "version": "3",
+            "order_significant": true,
+            "columns": [
+                {"name": "id", "logical_type": "utf8", "nullable": false},
+                {"name": "extra", "logical_type": "utf8", "nullable": true}
+            ]
+        });
+        let path = write_schema_file(&dir, "other.json", &other);
+        let err =
+            resolve_pin(Some(path), None, None, &verified).expect_err("different bytes must fail");
+        assert!(err.contains("differ from --schema"), "{err}");
+        let err = resolve_pin(
+            None,
+            Some("4".into()),
+            Some(verified.fingerprint_hex()),
+            &verified,
+        )
+        .expect_err("wrong version must fail");
+        assert!(err.contains("pinned mismatch"), "{err}");
+        let err = resolve_pin(None, Some("3".into()), Some("0".repeat(64)), &verified)
+            .expect_err("wrong fingerprint must fail");
+        assert!(err.contains("pinned mismatch"), "{err}");
+        let err = resolve_pin(Some("missing.json".into()), None, None, &verified)
+            .expect_err("missing schema file must fail");
+        assert!(err.contains("missing.json"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

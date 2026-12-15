@@ -479,6 +479,44 @@ mod tests {
     }
 
     #[test]
+    fn depth_guards_fire_on_forced_over_depth() {
+        // Defense-in-depth: the `depth > MAX` entry guard and the
+        // container-entry `next_depth` guards are unreachable through the
+        // public API (the iterative gate fires first), so exercise them
+        // directly with forced depths.
+        let err = validate_logical_type_depth(
+            "t",
+            &LogicalType::Utf8,
+            &serde_json::json!("x"),
+            crate::MAX_NESTING_DEPTH + 1,
+        )
+        .expect_err("entry guard must fire");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        let list = LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        };
+        let err = validate_logical_type_depth(
+            "t",
+            &list,
+            &serde_json::json!([]),
+            crate::MAX_NESTING_DEPTH,
+        )
+        .expect_err("list guard must fire");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        let table = LogicalType::Table {
+            fields: vec![col("x", LogicalType::Utf8, false)],
+        };
+        let err = validate_logical_type_depth(
+            "t",
+            &table,
+            &serde_json::json!({}),
+            crate::MAX_NESTING_DEPTH,
+        )
+        .expect_err("table guard must fire");
+        assert!(err.message.contains("exceeds max"), "{err}");
+    }
+
+    #[test]
     fn scalar_arms_accept_and_reject() {
         use serde_json::json;
         let cases: Vec<(LogicalType, serde_json::Value, serde_json::Value)> = vec![

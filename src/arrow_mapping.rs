@@ -224,6 +224,131 @@ mod tests {
     }
 
     #[test]
+    fn every_scalar_arm_maps() {
+        // One assertion per match arm in `to_arrow_type_depth`: untested
+        // arms are untested code, so cover them all, not just a sample.
+        let cases: Vec<(LogicalType, DataType)> = vec![
+            (LogicalType::Null, DataType::Null),
+            (LogicalType::Boolean, DataType::Boolean),
+            (LogicalType::Int8, DataType::Int8),
+            (LogicalType::Int16, DataType::Int16),
+            (LogicalType::Int32, DataType::Int32),
+            (LogicalType::Int64, DataType::Int64),
+            (LogicalType::UInt8, DataType::UInt8),
+            (LogicalType::UInt16, DataType::UInt16),
+            (LogicalType::UInt32, DataType::UInt32),
+            (LogicalType::UInt64, DataType::UInt64),
+            (LogicalType::Float16, DataType::Float16),
+            (LogicalType::Float32, DataType::Float32),
+            (LogicalType::Float64, DataType::Float64),
+            (
+                LogicalType::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                DataType::Decimal128(10, 2),
+            ),
+            (
+                LogicalType::Decimal256 {
+                    precision: 20,
+                    scale: 2,
+                },
+                DataType::Decimal256(20, 2),
+            ),
+            (LogicalType::Utf8, DataType::Utf8),
+            (LogicalType::LargeUtf8, DataType::LargeUtf8),
+            (LogicalType::Binary, DataType::Binary),
+            (LogicalType::LargeBinary, DataType::LargeBinary),
+            (LogicalType::Date32, DataType::Date32),
+            (LogicalType::Date64, DataType::Date64),
+            (
+                LogicalType::Time32Seconds,
+                DataType::Time32(TimeUnit::Second),
+            ),
+            (
+                LogicalType::Time32Millis,
+                DataType::Time32(TimeUnit::Millisecond),
+            ),
+            (
+                LogicalType::Time64Micros,
+                DataType::Time64(TimeUnit::Microsecond),
+            ),
+            (
+                LogicalType::Time64Nanos,
+                DataType::Time64(TimeUnit::Nanosecond),
+            ),
+            (
+                LogicalType::TimestampSecondsUtc,
+                DataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
+            ),
+            (
+                LogicalType::TimestampMillisUtc,
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            ),
+            (
+                LogicalType::TimestampMicrosUtc,
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            ),
+            (
+                LogicalType::TimestampNanosUtc,
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            ),
+            (
+                LogicalType::DurationSeconds,
+                DataType::Duration(TimeUnit::Second),
+            ),
+            (
+                LogicalType::DurationMillis,
+                DataType::Duration(TimeUnit::Millisecond),
+            ),
+            (
+                LogicalType::DurationMicros,
+                DataType::Duration(TimeUnit::Microsecond),
+            ),
+            (
+                LogicalType::DurationNanos,
+                DataType::Duration(TimeUnit::Nanosecond),
+            ),
+            (
+                LogicalType::IntervalYearMonth,
+                DataType::Interval(IntervalUnit::YearMonth),
+            ),
+            (
+                LogicalType::IntervalDayTime,
+                DataType::Interval(IntervalUnit::DayTime),
+            ),
+            (
+                LogicalType::IntervalMonthDayNano,
+                DataType::Interval(IntervalUnit::MonthDayNano),
+            ),
+        ];
+        for (lt, expected) in &cases {
+            assert_eq!(&to_arrow_type(lt).unwrap(), expected, "{}", lt.as_str());
+        }
+        // `List` wraps its element in a non-nullable `element` field.
+        match to_arrow_type(&LogicalType::List {
+            element: Box::new(LogicalType::Int32),
+        })
+        .unwrap()
+        {
+            DataType::List(field) => {
+                assert_eq!(field.name(), "element");
+                assert_eq!(field.data_type(), &DataType::Int32);
+                assert!(!field.is_nullable());
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+        // Over-depth lists error instead of recursing.
+        let mut deep = LogicalType::Utf8;
+        for _ in 0..=MAX_NESTING_DEPTH {
+            deep = LogicalType::List {
+                element: Box::new(deep),
+            };
+        }
+        assert!(matches!(to_arrow_type(&deep), Err(SealError::BadType(_))));
+    }
+
+    #[test]
     fn nested_table_maps_to_struct() {
         let lt = LogicalType::Table {
             fields: vec![

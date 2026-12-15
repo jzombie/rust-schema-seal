@@ -639,6 +639,23 @@ fn cli_error_paths_fail_closed() {
         );
         assert!(!out.status.success(), "bad key {bad_key:?} must fail");
     }
+    // Unwritable output: a directory where the lockfile should go.
+    let out = run(
+        b,
+        &[
+            "seal",
+            "--schema",
+            v1.to_str().unwrap(),
+            "--key",
+            sk.to_str().unwrap(),
+            "--sealed-at",
+            "2026-01-01T00:00:00Z",
+            "--out",
+            dir.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!out.status.success(), "directory --out must fail");
     // Notes ride along outside the envelope.
     let s1 = dir.join("v1.sealed.json");
     assert!(run(
@@ -690,6 +707,88 @@ fn cli_error_paths_fail_closed() {
     // verify-chain without any key material.
     let out = run(b, &["verify-chain", "--chain", s1.to_str().unwrap()], None);
     assert!(!out.status.success(), "keyless verify-chain must fail");
+    // Nonexistent key paths are not files, so they fall through to the
+    // inline-hex branch and fail hex decoding there. Existing files with
+    // bytes that are not valid UTF-8 exercise the `read_to_string` error
+    // branch in both key loaders (`load_signing_key` via `seal --key`,
+    // `load_verifying_key` via `verify --pubkey`).
+    for bad_key in [
+        dir.join("missing.hex").to_str().unwrap().to_string(),
+        dir.join("missing.pub").to_str().unwrap().to_string(),
+    ] {
+        let out = run(
+            b,
+            &[
+                "verify",
+                "--sealed",
+                s1.to_str().unwrap(),
+                "--pubkey",
+                &bad_key,
+            ],
+            None,
+        );
+        assert!(!out.status.success(), "missing key path must fail");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("bad key:"),
+            "missing path must fail as inline hex, got: {err}"
+        );
+    }
+    let bad_utf8 = dir.join("bad_utf8.hex");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe]).unwrap();
+    let out = run(
+        b,
+        &[
+            "seal",
+            "--schema",
+            v1.to_str().unwrap(),
+            "--key",
+            bad_utf8.to_str().unwrap(),
+            "--sealed-at",
+            "2026-01-01T00:00:00Z",
+            "--out",
+            dir.join("bad.sealed.json").to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!out.status.success(), "non-UTF8 key file must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("bad_utf8.hex"),
+        "key read error must name the file, got: {err}"
+    );
+    let out = run(
+        b,
+        &[
+            "verify",
+            "--sealed",
+            s1.to_str().unwrap(),
+            "--pubkey",
+            bad_utf8.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!out.status.success(), "non-UTF8 pubkey file must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("bad_utf8.hex"),
+        "pubkey read error must name the file, got: {err}"
+    );
+    // Unreadable stdin: a directory fd as stdin fails the read.
+    #[cfg(unix)]
+    {
+        let dir_fd = std::fs::File::open(&dir).unwrap();
+        let out = Command::new(b)
+            .args(["fingerprint", "--schema", "-"])
+            .stdin(Stdio::from(dir_fd))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn schema-seal")
+            .wait_with_output()
+            .expect("wait schema-seal");
+        assert!(!out.status.success(), "directory stdin must fail");
+    }
     // Unwritable public-key output.
     let out = run(
         b,

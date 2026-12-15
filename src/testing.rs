@@ -518,6 +518,47 @@ mod keyless_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mint_lock_reports_unwritable_paths() {
+        // Read-only dirs make persistence fail: first at directory
+        // creation, then at file write. Unix-only: Windows ignores the
+        // read-only bit on directories, and coverage uploads from ubuntu.
+        // Permission restoration is Drop-guarded so a panicking assert
+        // can never leave a 0o555 directory behind in temp_dir().
+        use std::os::unix::fs::PermissionsExt as _;
+        struct PermRestore {
+            path: std::path::PathBuf,
+        }
+        impl Drop for PermRestore {
+            fn drop(&mut self) {
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = tmpdir("readonly");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let expected = spec("s", "1", false);
+        let ro = dir.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let restore = PermRestore { path: ro.clone() };
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(ro.join("probe"), "x").is_ok() {
+            // Running as root: permission bits do not apply; skip.
+            // Drop the guard first so 0o755 is restored before cleanup.
+            drop(restore);
+            let _ = std::fs::remove_file(ro.join("probe"));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let deep = ro.join("sub").join("s.v1.sealed.json");
+        assert!(mint_lock(&deep, &expected, &sk, "2026-01-01T00:00:00Z").is_err());
+        let flat = ro.join("s.v1.sealed.json");
+        assert!(mint_lock(&flat, &expected, &sk, "2026-01-01T00:00:00Z").is_err());
+        drop(restore);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn lockfiles_match_rejects_missing_and_garbage() {
         let dir = tmpdir("matchfail");

@@ -49,6 +49,10 @@ arrow = "60"
 parquet = "60"
 rand = "0.10"
 
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
 [[example]]
 name = "parquet_roundtrip"
 required-features = ["arrow"]

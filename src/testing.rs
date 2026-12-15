@@ -40,8 +40,29 @@ pub fn check_lock(
     signing_key: &SigningKey,
     sealed_at: &str,
 ) -> Result<(), crate::SealError> {
+    check_lock_with_mint(
+        path,
+        expected,
+        signing_key,
+        sealed_at,
+        std::env::var("SCHEMA_SEAL_MINT").as_deref() == Ok("1"),
+    )
+}
+
+/// Verify `path` against `expected`, minting when `mint` is set.
+/// [`check_lock`] wires `mint` to `SCHEMA_SEAL_MINT=1`; tests call this
+/// directly with an explicit flag so they never mutate process-global
+/// environment state and stay deterministic even when the ambient
+/// environment sets `SCHEMA_SEAL_MINT=1`.
+fn check_lock_with_mint(
+    path: &Path,
+    expected: &TableSchema,
+    signing_key: &SigningKey,
+    sealed_at: &str,
+    mint: bool,
+) -> Result<(), crate::SealError> {
     let verifying = signing_key.verifying_key();
-    if std::env::var("SCHEMA_SEAL_MINT").as_deref() == Ok("1") {
+    if mint {
         mint_lock(path, expected, signing_key, sealed_at)?;
         return Ok(());
     }
@@ -308,6 +329,36 @@ mod keyless_tests {
         dir
     }
 
+    /// Restores a process-global env var on drop, so a panic mid-test can
+    /// never leak `SCHEMA_SEAL_MINT=1` into sibling tests. All env-mutating
+    /// tests hold `MINT_GUARD` while the guard lives.
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// `SCHEMA_SEAL_MINT` is process-global: the single test that mutates
+    /// it holds this while the guard lives, so no parallel thread can
+    /// observe the flag mid-flight.
+    static MINT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn lockfiles_match_and_dump_roundtrip() {
         let dir = tmpdir("match");
@@ -332,6 +383,249 @@ mod keyless_tests {
         dump_specs_to_dir(&[v2], &dir).unwrap();
         let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
         assert!(bad.is_err(), "removed column across versions must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_skips_non_lockfiles() {
+        let dir = tmpdir("skip");
+        dump_specs_to_dir(&[spec("s", "1", false)], &dir).unwrap();
+        // `*.sealed.json` envelopes, extensionless notes, and files without
+        // a `.v` version tag are not lockfiles and must be ignored.
+        std::fs::write(dir.join("s.v1.sealed.json"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+        std::fs::write(dir.join("unversioned.json"), "{}").unwrap();
+        assert_chain_compatible(&dir);
+        // A `.v` tag with a non-numeric version is a hard failure.
+        std::fs::write(dir.join("s.vX.json"), "{}").unwrap();
+        let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
+        assert!(bad.is_err(), "non-numeric version must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_rejects_filename_payload_mismatch() {
+        let dir = tmpdir("mismatch");
+        // Payload id disagrees with the filename id.
+        let mut s = spec("other", "1", false);
+        std::fs::write(
+            dir.join("s.v1.json"),
+            serde_json::to_string_pretty(&s).unwrap(),
+        )
+        .unwrap();
+        let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
+        assert!(bad.is_err(), "id mismatch must fail");
+        // Non-canonical version in the filename (`01`).
+        s.id = "s".into();
+        std::fs::write(
+            dir.join("s.v01.json"),
+            serde_json::to_string_pretty(&s).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(dir.join("s.v1.json"));
+        let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
+        assert!(bad.is_err(), "non-canonical version must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_lock_verifies_and_detects_drift() {
+        // Explicit `mint = false`: deterministic even when the ambient
+        // environment sets `SCHEMA_SEAL_MINT=1`.
+        let dir = tmpdir("check");
+        let path = dir.join("s.v1.sealed.json");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let expected = spec("s", "1", false);
+        // Missing file is an error outside mint mode.
+        assert!(
+            check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).is_err()
+        );
+        mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
+        check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).unwrap();
+        // Drifted expectation fails.
+        let mut drifted = expected.clone();
+        drifted.columns[0].nullable = true;
+        assert!(check_lock_with_mint(&path, &drifted, &sk, "2026-01-01T00:00:00Z", false).is_err());
+        // Minting onto the same file evolves via `seal_next`.
+        let mut v2 = expected.clone();
+        v2.version = "2".into();
+        v2.columns
+            .push(ColumnSpec::new("b", LogicalType::Utf8, true, "B."));
+        mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z").unwrap();
+        check_lock_with_mint(&path, &v2, &sk, "2026-02-01T00:00:00Z", false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_lock_with_mint_writes_genesis_and_evolves() {
+        // Explicit `mint = true`: the mint path without touching the
+        // process-global flag.
+        let dir = tmpdir("mintflag");
+        let path = dir.join("sub").join("s.v1.sealed.json");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let expected = spec("s", "1", false);
+        check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", true).unwrap();
+        assert!(path.is_file(), "mint must write the lockfile");
+        check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_lock_honors_mint_env_flag() {
+        // The only test that mutates the process-global flag: serialized
+        // on `MINT_GUARD`, restored by `Drop` even on panic.
+        let _guard = MINT_GUARD.lock().unwrap();
+        let _restore = EnvRestore::set("SCHEMA_SEAL_MINT", "1");
+        let dir = tmpdir("envmint");
+        let path = dir.join("sub").join("s.v1.sealed.json");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let expected = spec("s", "1", false);
+        check_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
+        assert!(path.is_file(), "mint must write the lockfile");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mint_lock_propagates_non_notfound_errors() {
+        // A directory where the lockfile should be: `read_to_string` fails
+        // with `IsADirectory`, which must surface, never mint.
+        let dir = tmpdir("isdir");
+        let path = dir.join("sub");
+        std::fs::create_dir_all(&path).unwrap();
+        let sk = SigningKey::generate(&mut rand::rng());
+        assert!(mint_lock(&path, &spec("s", "1", false), &sk, "2026-01-01T00:00:00Z").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_and_unwritable_lockfiles_fail_loudly() {
+        let dir = tmpdir("corrupt");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let expected = spec("s", "1", false);
+        // Corrupt bytes: neither verify nor mint-onto can parse them.
+        // Explicit `mint = false`: deterministic under any ambient env.
+        let path = dir.join("s.v1.sealed.json");
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(
+            check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).is_err()
+        );
+        assert!(mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").is_err());
+        // A regular file where the parent dir should be: the write fails.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let nested = blocker.join("s.v1.sealed.json");
+        assert!(mint_lock(&nested, &expected, &sk, "2026-01-01T00:00:00Z").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lockfiles_match_rejects_missing_and_garbage() {
+        let dir = tmpdir("matchfail");
+        let specs = vec![spec("s", "1", false)];
+        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&specs, &dir));
+        assert!(bad.is_err(), "missing lockfile must fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s.v1.json"), "{not json}\n").unwrap();
+        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&specs, &dir));
+        assert!(bad.is_err(), "unparsable lockfile must fail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_lock_with_store_matches_and_rejects() {
+        let dir = tmpdir("store");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let vk = sk.verifying_key();
+        let key_id = crate::key_id_for(&vk);
+        let store_dir = dir.join("trusted_keys");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(
+            store_dir.join(format!("{key_id}.pub.hex")),
+            hex::encode(vk.as_bytes()),
+        )
+        .unwrap();
+        std::fs::write(
+            store_dir.join("keys.json"),
+            serde_json::json!({"keys": [{
+                "key_id": key_id,
+                "algorithm": "ed25519",
+                "scope": ["s"],
+                "status": "active",
+                "origin": "test",
+                "pubkey_file": format!("{key_id}.pub.hex"),
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let store = TrustStore::load(&store_dir).unwrap();
+        let expected = spec("s", "1", false);
+        let sealed = SealedFile::seal(
+            expected.clone(),
+            &sk,
+            SchemaMetadata::default(),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let got = check_lock_with_store(&store, sealed, &expected).unwrap();
+        assert_eq!(got.canonical_bytes(), expected.canonical_bytes());
+        // Wrong expectation fails.
+        let mut other = expected.clone();
+        other.columns[0].nullable = true;
+        let sealed2 = SealedFile::seal(
+            expected.clone(),
+            &sk,
+            SchemaMetadata::default(),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert!(check_lock_with_store(&store, sealed2, &other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specs_committed_passes_in_clean_repo_and_fails_when_dirty() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tmpdir("gitrepo");
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "test"]);
+        let specs = vec![spec("s", "1", false)];
+        let subdir = "schemas";
+        dump_specs_to_dir(&specs, &dir.join(subdir)).unwrap();
+        run(&["add", "."]);
+        // `-c commit.gpgsign=false` plus `--no-verify`: host-global signing
+        // config and hooks must never break this hermetic repo.
+        run(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-m",
+            "locks",
+        ]);
+        assert_specs_committed(&specs, &dir, subdir);
+        // Dirty the lockfile: the gate must fail.
+        std::fs::write(dir.join(subdir).join("s.v1.json"), "{\"tampered\": true}\n").unwrap();
+        let bad = std::panic::catch_unwind(|| assert_specs_committed(&specs, &dir, subdir));
+        assert!(bad.is_err(), "dirty lockfile must fail");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

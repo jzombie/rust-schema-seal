@@ -479,6 +479,118 @@ mod tests {
     }
 
     #[test]
+    fn scalar_arms_accept_and_reject() {
+        use serde_json::json;
+        let cases: Vec<(LogicalType, serde_json::Value, serde_json::Value)> = vec![
+            (LogicalType::Null, json!(null), json!("x")),
+            (LogicalType::Boolean, json!(true), json!(1)),
+            (LogicalType::Int8, json!(-128), json!(128)),
+            (LogicalType::Int16, json!(-32768), json!(32768)),
+            (
+                LogicalType::Int32,
+                json!(-2147483648i64),
+                json!(2147483648i64),
+            ),
+            (LogicalType::Int64, json!(-5), json!("5")),
+            (LogicalType::UInt8, json!(255), json!(256)),
+            (LogicalType::UInt16, json!(65535), json!(65536)),
+            (
+                LogicalType::UInt32,
+                json!(4294967295u64),
+                json!(4294967296u64),
+            ),
+            (LogicalType::UInt64, json!(7), json!(-1)),
+            (LogicalType::Float16, json!(1.5), json!("x")),
+            (LogicalType::Float32, json!(1.5), json!(true)),
+            (LogicalType::Float64, json!(1.5), json!(null)),
+            (
+                LogicalType::Decimal128 {
+                    precision: 10,
+                    scale: 2,
+                },
+                json!("10.5"),
+                json!(true),
+            ),
+            (
+                LogicalType::Decimal256 {
+                    precision: 20,
+                    scale: 2,
+                },
+                json!(10.5),
+                json!(false),
+            ),
+            (LogicalType::Utf8, json!("a"), json!(1)),
+            (LogicalType::LargeUtf8, json!("a"), json!(1)),
+            (LogicalType::Binary, json!("a"), json!(1)),
+            (LogicalType::LargeBinary, json!("a"), json!(1)),
+            (LogicalType::Date32, json!("2026-01-01"), json!(false)),
+            (LogicalType::Date64, json!(0), json!(false)),
+            (LogicalType::Time32Seconds, json!(0), json!(false)),
+            (LogicalType::Time32Millis, json!(0), json!(false)),
+            (LogicalType::Time64Micros, json!(0), json!(false)),
+            (LogicalType::Time64Nanos, json!(0), json!(false)),
+            (
+                LogicalType::TimestampSecondsUtc,
+                json!("2026-01-01T00:00:00Z"),
+                json!(false),
+            ),
+            (LogicalType::TimestampMillisUtc, json!(0), json!(false)),
+            (LogicalType::TimestampMicrosUtc, json!(0), json!(false)),
+            (LogicalType::TimestampNanosUtc, json!(0), json!(false)),
+            (LogicalType::DurationSeconds, json!(0), json!(false)),
+            (LogicalType::DurationMillis, json!(0), json!(false)),
+            (LogicalType::DurationMicros, json!(0), json!(false)),
+            (LogicalType::DurationNanos, json!(0), json!(false)),
+            (LogicalType::IntervalYearMonth, json!(0), json!(false)),
+            (LogicalType::IntervalDayTime, json!(0), json!(false)),
+            (LogicalType::IntervalMonthDayNano, json!(0), json!(false)),
+            (LogicalType::custom("tag"), json!("v"), json!(1)),
+        ];
+        for (lt, good, bad) in &cases {
+            validate_logical_type("t", lt, good).expect("good value must pass");
+            assert!(
+                validate_logical_type("t", lt, bad).is_err(),
+                "bad value must fail for {}",
+                lt.as_str()
+            );
+        }
+        // Range-helper edges: non-numeric input and below-min values.
+        assert!(validate_logical_type("t", &LogicalType::Int8, &json!("x")).is_err());
+        assert!(validate_logical_type("t", &LogicalType::UInt8, &json!(-1)).is_err());
+        assert!(validate_logical_type("t", &LogicalType::UInt8, &json!("x")).is_err());
+    }
+
+    #[test]
+    fn entry_points_and_shapes() {
+        // Display renders `path: message`.
+        let f = ValidationFailure {
+            path: "s.c".into(),
+            message: "boom".into(),
+        };
+        assert_eq!(format!("{f}"), "s.c: boom");
+        // Top level must be an object.
+        assert!(validate_json_against_schema(&spec(), &serde_json::json!([1])).is_err());
+        // Public `validate_column`: missing and null handling.
+        let c = col("c", LogicalType::Utf8, false);
+        assert!(validate_column("s", &c, None).is_err());
+        assert!(validate_column("s", &c, Some(&serde_json::Value::Null)).is_err());
+        let cn = col("c", LogicalType::Utf8, true);
+        validate_column("s", &cn, None).unwrap();
+        validate_column("s", &cn, Some(&serde_json::Value::Null)).unwrap();
+        // Public `validate_logical_type` dispatches.
+        validate_logical_type("t", &LogicalType::Utf8, &serde_json::json!("a")).unwrap();
+        // Table rejects non-objects, List rejects non-arrays.
+        let t = LogicalType::Table {
+            fields: vec![col("x", LogicalType::Utf8, false)],
+        };
+        assert!(validate_logical_type("t", &t, &serde_json::json!([1])).is_err());
+        let l = LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        };
+        assert!(validate_logical_type("t", &l, &serde_json::json!({"a": 1})).is_err());
+    }
+
+    #[test]
     fn list_validates_elements() {
         let spec = TableSchema {
             id: "l".into(),

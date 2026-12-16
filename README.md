@@ -13,6 +13,24 @@ Arrow blocks run under `--features arrow` / `--features arrow-array`).
 Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 [SPEC.md](SPEC.md) for the wire specification.
 
+**Contents**
+
+- [Installation](#installation)
+- [A spec in code: every column kind](#a-spec-in-code-every-column-kind)
+- [Sealing with a raw key: seal, verify, pin, persist](#sealing-with-a-raw-key-seal-verify-pin-persist)
+- [Trust store: anchor, scope, and status enforcement](#trust-store-anchor-scope-and-status-enforcement)
+- [Keyless drift locking (no keys, no signatures)](#keyless-drift-locking-no-keys-no-signatures)
+- [Runtime JSON validation](#runtime-json-validation)
+- [Evolution: diff and require_backward_compatible](#evolution-diff-and-require_backward_compatible)
+- [Arrow validation (arrow feature)](#arrow-validation-arrow-feature)
+- [Arrow batch validation (arrow-array feature)](#arrow-batch-validation-arrow-array-feature)
+- [Parquet round trip (arrow-array feature)](#parquet-round-trip-arrow-array-feature)
+- [Rendering](#rendering)
+- [CLI](#cli)
+- [Examples](#examples)
+- [Security and audit status](#security-and-audit-status)
+- [License](#license)
+
 ## Installation
 
 ```toml
@@ -504,21 +522,20 @@ let _ = std::fs::remove_dir_all(&dir);
 
 ## Runtime JSON validation
 
-`schema_seal::validate` checks a `serde_json::Value` against the
+The unified `Validator` checks a `serde_json::Value` against the
 code-derived spec: non-nullable columns must be present and non-null,
 JSON types must match each `LogicalType` (including range-checked
 scalars), nested `Table` values recurse, `List` elements are each
-checked. Every entry point is shown happy-path below; strict mode
-(writers) rejects unknown keys, open mode (readers) tolerates them:
+checked. Compile once with `Validator::strict` (writers: unknown keys
+fail) or `Validator::open` (readers: unknown keys and missing nullable
+fields tolerated); construction validates the spec and caches its
+fingerprint, so per-row validation pays no SHA-256. JSON validation is
+structural wire checking - decimals, temporals, and binaries travel as
+strings/numbers and are not format-checked:
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-use schema_seal::validate::{
-    validate_column, validate_column_with_mode, validate_json_against_schema,
-    validate_json_against_schema_strict, validate_json_against_schema_with_mode,
-    validate_logical_type, validate_logical_type_with_mode, ValidationMode,
-};
-use schema_seal::{ColumnSpec, LogicalType, TableSchema};
+use schema_seal::{ColumnSpec, LogicalType, TableSchema, Validate, Validator};
 
 let spec = TableSchema {
     id: "orders".into(),
@@ -564,35 +581,22 @@ let valid: serde_json::Value = serde_json::json!({
     "address": {"street": "Main St"},
     "tags": ["x", "y"]
 });
-validate_json_against_schema(&spec, &valid)?;
-validate_json_against_schema_strict(&spec, &valid)?;
-validate_json_against_schema_with_mode(&spec, &valid, ValidationMode::Open)?;
-validate_json_against_schema_with_mode(&spec, &valid, ValidationMode::Strict)?;
+let strict = Validator::strict(&spec)?;
+let open = Validator::open(&spec)?;
+assert_eq!(strict.fingerprint_hex(), spec.fingerprint_hex());
+strict.validate(&valid)?;
+open.validate(&valid)?;
 
 // Open mode (readers) tolerates unknown keys; strict mode (writers) fails.
 let with_extra = serde_json::json!({
     "id": "a1", "qty": 3, "cik": "0000320193", "sneaky": 1
 });
-validate_json_against_schema(&spec, &with_extra)?;
-assert!(validate_json_against_schema_strict(&spec, &with_extra).is_err());
-
-// Single-column and single-type entry points.
-validate_column("orders", &spec.columns[0], Some(&serde_json::json!("a1")))?;
-validate_column_with_mode(
-    "orders",
-    &spec.columns[4],
-    Some(&serde_json::json!({"street": "Main", "planet": "Earth"})),
-    ValidationMode::Open,
-)?;
-validate_logical_type("orders.id", &LogicalType::Utf8, &serde_json::json!("a1"))?;
-// Range-checked scalars: 100 fits in an `int8`.
-validate_logical_type("orders.qty", &LogicalType::Int8, &serde_json::json!(100))?;
-validate_logical_type_with_mode(
-    "orders.address",
-    &spec.columns[4].logical_type,
-    &serde_json::json!({"street": "Main", "planet": "Earth"}),
-    ValidationMode::Open,
-)?;
+open.validate(&with_extra)?;
+assert!(strict.validate(&with_extra).is_err());
+// A mistyped value fails in either mode.
+assert!(open
+    .validate(&serde_json::json!({"id": "a1", "qty": "three", "cik": "0000320193"}))
+    .is_err());
 
 // Struct conformance: strict validation of a serialized sample.
 #[derive(serde::Serialize)]
@@ -609,20 +613,20 @@ struct Order {
     address: Option<Address>,
     tags: Vec<String>,
 }
-schema_seal::testing::assert_struct_conforms(
-    &spec,
-    &Order {
-        id: "a1".into(),
-        qty: 3,
-        note: None,
-        cik: "0000320193".into(),
-        address: Some(Address {
-            street: "Main St".into(),
-            zip: None,
-        }),
-        tags: vec!["x".into()],
-    },
-);
+let row = Order {
+    id: "a1".into(),
+    qty: 3,
+    note: None,
+    cik: "0000320193".into(),
+    address: Some(Address {
+        street: "Main St".into(),
+        zip: None,
+    }),
+    tags: vec!["x".into()],
+};
+strict.validate_struct(&row)?;
+// The testing helper wraps the same strict check with panics.
+schema_seal::testing::assert_struct_conforms(&spec, &row);
 # Ok(())
 # }
 ```
@@ -755,9 +759,11 @@ With `--features arrow`, the spec derives an Arrow schema and any
 assembled schema can be validated against the spec. `to_arrow_schema`
 is the plain conversion; `to_sealed_arrow_schema` additionally stamps
 the seal into schema metadata and attaches column descriptions as field
-metadata. `validate_arrow_schema` enforces names, types,
-nullability, order (when `order_significant`), and the stamp - an
-unsealed schema is rejected below:
+metadata. `Validator` enforces the same contract for Arrow schemas
+through `Validate`: names, types (under the validator's custom
+mapper), nullability, order (when `order_significant`), and the seal
+stamp per its `StampPolicy` - an unsealed schema is rejected below,
+while open mode tolerates extra columns from a newer writer:
 
 ```rust
 # #[cfg(not(feature = "arrow"))]
@@ -769,8 +775,8 @@ use schema_seal::{
     to_arrow_field, to_arrow_field_with_custom, to_arrow_schema,
     to_arrow_schema_with_custom, to_arrow_type, to_arrow_type_with_custom,
     to_sealed_arrow_schema, to_sealed_arrow_schema_with_custom,
-    validate_arrow_schema, validate_arrow_schema_with_fingerprint,
-    ColumnSpec, LogicalType, TableSchema, FIELD_METADATA_DESCRIPTION,
+    ColumnSpec, LogicalType, StampPolicy, TableSchema, Validate, Validator,
+    FIELD_METADATA_DESCRIPTION,
     META_SCHEMA_SEAL_FINGERPRINT, META_SCHEMA_SEAL_ID,
     META_SCHEMA_SEAL_VERSION,
 };
@@ -861,10 +867,15 @@ assert_eq!(
 let sealed_custom = to_sealed_arrow_schema_with_custom(&spec, cik_large)?;
 assert_eq!(sealed_custom.field(1).data_type(), &DataType::LargeUtf8);
 
-// Validation: happy path and cached-fingerprint path.
-validate_arrow_schema(&spec, &sealed)?;
-let fp = spec.fingerprint_hex();
-validate_arrow_schema_with_fingerprint(&spec, &fp, &sealed)?;
+// Validation through the unified Validator (fingerprint cached at
+// construction; the same validator checks JSON values too).
+let validator = Validator::strict(&spec)?;
+assert_eq!(validator.fingerprint_hex(), spec.fingerprint_hex());
+validator.validate(&sealed)?;
+// The mapper-carrying validator accepts the custom-mapped schema.
+Validator::strict(&spec)?
+    .with_custom_mapper(cik_large)
+    .validate(&sealed_custom)?;
 
 let cloned_fields = |schema: &ArrowSchema| {
     schema
@@ -873,10 +884,21 @@ let cloned_fields = |schema: &ArrowSchema| {
         .map(|f| (**f).clone())
         .collect::<Vec<Field>>()
 };
-// Unsealed (unstamped) schema.
+// Unsealed (unstamped) schema: required stamp rejects it...
 let bare = ArrowSchema::new(cloned_fields(&sealed));
-let err = validate_arrow_schema(&spec, &bare).unwrap_err();
+let err = validator.validate(&bare).unwrap_err();
 assert!(err.to_string().contains("schema_seal.id"), "{err}");
+// ...while StampPolicy::Optional tolerates external unstamped schemas.
+Validator::strict(&spec)?
+    .with_stamp(StampPolicy::Optional)
+    .validate(&bare)?;
+// Open mode tolerates a column added by a newer writer.
+let mut extra_fields = cloned_fields(&sealed);
+extra_fields.push(Field::new("future", DataType::Utf8, true));
+Validator::open(&spec)?.validate(&ArrowSchema::new_with_metadata(
+    extra_fields,
+    sealed.metadata().clone(),
+))?;
 
 // Unordered spec: any permutation matches by name.
 let mut unordered_spec = spec.clone();
@@ -886,7 +908,7 @@ let mut permuted = cloned_fields(&unordered_sealed);
 permuted.reverse();
 let permuted_schema =
     ArrowSchema::new_with_metadata(permuted, unordered_sealed.metadata().clone());
-validate_arrow_schema(&unordered_spec, &permuted_schema)?;
+Validator::strict(&unordered_spec)?.validate(&permuted_schema)?;
 
 # Ok(())
 # }
@@ -894,13 +916,14 @@ validate_arrow_schema(&unordered_spec, &permuted_schema)?;
 
 ## Arrow batch validation (`arrow-array` feature)
 
-With `--features arrow-array`, `build_record_batch` assembles named
-arrays into a `RecordBatch` only after validating both the supplied
-Arrow schema and every array (names and exact types; swapped
-same-type columns are rejected below).
-`validate_record_batch` applies the same schema contract to a batch
-built elsewhere. For unordered specs, arrays bind in Arrow-schema field
-order, so a valid permutation never transposes same-type columns:
+With `--features arrow-array`, `Validator::build_record_batch`
+assembles named arrays into a `RecordBatch` only after validating both
+the supplied Arrow schema and every array (names, exact types under
+the validator's mapper, and recursive null checks; swapped same-type
+columns are rejected below). `Validate<RecordBatch>` applies the same
+contract to a batch built elsewhere. For unordered specs, arrays bind
+in Arrow-schema field order, so a valid permutation never transposes
+same-type columns:
 
 ```rust
 # #[cfg(not(feature = "arrow-array"))]
@@ -909,10 +932,8 @@ order, so a valid permutation never transposes same-type columns:
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 use arrow_array::{ArrayRef, BooleanArray, StringArray};
 use schema_seal::{
-    build_record_batch, build_record_batch_with_fingerprint,
-    to_sealed_arrow_schema, validate_record_batch,
-    validate_record_batch_with_fingerprint, ColumnSpec, LogicalType,
-    TableSchema,
+    to_sealed_arrow_schema, ColumnSpec, LogicalType, TableSchema, Validate,
+    Validator,
 };
 use std::sync::Arc;
 
@@ -945,21 +966,18 @@ fn cols() -> Vec<(&'static str, ArrayRef)> {
 
 let spec = make_spec(true);
 let sealed = Arc::new(to_sealed_arrow_schema(&spec)?);
-let fp = spec.fingerprint_hex();
-
-// Happy path, plus the cached-fingerprint variants.
-let batch = build_record_batch(&spec, Arc::clone(&sealed), cols())?;
+// One compiled validator (fingerprint cached) builds and checks batches.
+let validator = Validator::strict(&spec)?;
+let batch = validator.build_record_batch(Arc::clone(&sealed), cols())?;
 assert_eq!(batch.num_rows(), 1);
-validate_record_batch(&spec, &batch)?;
-validate_record_batch_with_fingerprint(&spec, &fp, &batch)?;
-let batch =
-    build_record_batch_with_fingerprint(&spec, &fp, Arc::clone(&sealed), cols())?;
-validate_record_batch(&spec, &batch)?;
+validator.validate(&batch)?;
 
 // Swapped same-type columns fail on names before assembly.
 let mut swapped = cols();
 swapped.swap(0, 1);
-let err = build_record_batch(&spec, Arc::clone(&sealed), swapped).unwrap_err();
+let err = validator
+    .build_record_batch(Arc::clone(&sealed), swapped)
+    .unwrap_err();
 assert!(err.to_string().contains("column 0 expected `ticker`, got `cik`"), "{err}");
 
 // Unordered spec with a permuted (valid) Arrow schema: values bind to
@@ -976,7 +994,8 @@ let permuted = Arc::new(schema_seal::arrow_schema::Schema::new_with_metadata(
     fields,
     unordered_sealed.metadata().clone(),
 ));
-let batch = build_record_batch(&unordered, permuted, cols())?;
+let unordered_validator = Validator::strict(&unordered)?;
+let batch = unordered_validator.build_record_batch(permuted, cols())?;
 let schema = batch.schema();
 let cik_idx = schema.index_of("cik")?;
 let ticker_idx = schema.index_of("ticker")?;
@@ -992,16 +1011,21 @@ let ticker = batch
     .expect("ticker is Utf8");
 assert_eq!(cik.value(0), "0000320193");
 assert_eq!(ticker.value(0), "AAPL");
-validate_record_batch(&unordered, &batch)?;
+unordered_validator.validate(&batch)?;
 # Ok(())
 # }
 ```
 
 ## Parquet round trip (`arrow-array` feature)
 
-Write a validated batch with `ArrowWriter`, read it back, and check the
-read schema fields (names, types, nullability) against the spec-derived
-schema before trusting any rows. This needs the `parquet` crate
+Write a validated batch with `ArrowWriter`, read it back, and validate
+the read schema and rows before trusting them. The stamp travels in
+Parquet footer key-value metadata (from `spec.seal_metadata()`),
+because the reader drops top-level Arrow schema metadata - so
+read-back validation pairs the target with the footer via `Stamped`.
+With schema-seal's `parquet` feature, `seal_writer_properties(&spec)`
+builds the writer properties and the footer metadata implements
+`MetadataMap` directly. This needs the `parquet` crate
 (`parquet = "60"`) alongside the `arrow-array` feature:
 
 ```rust
@@ -1014,8 +1038,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use schema_seal::arrow_schema::{DataType, Field, Fields};
 use schema_seal::{
-    build_record_batch, schema_to_svg, to_arrow_schema, to_sealed_arrow_schema,
-    validate_arrow_schema, ColumnSpec, LogicalType, TableSchema,
+    schema_to_svg, to_sealed_arrow_schema, ColumnSpec, LogicalType, Stamped,
+    TableSchema, Validate, Validator,
 };
 use std::sync::Arc;
 
@@ -1043,10 +1067,10 @@ let spec = TableSchema {
 };
 
 // Validate the sealed schema, build the batch, then write it.
+let validator = Validator::strict(&spec)?;
 let sealed = to_sealed_arrow_schema(&spec)?;
-validate_arrow_schema(&spec, &sealed)?;
-let batch = build_record_batch(
-    &spec,
+validator.validate(&sealed)?;
+let batch = validator.build_record_batch(
     Arc::new(sealed),
     vec![
         (
@@ -1082,24 +1106,49 @@ let path = std::env::temp_dir().join(format!(
     "schema-seal-readme-parquet-{}.parquet",
     std::process::id()
 ));
+// Stamp the footer KV metadata, so the seal survives writers that do
+// not embed an Arrow schema (and readers that drop its metadata).
+let kv: Vec<parquet::file::metadata::KeyValue> = spec
+    .seal_metadata()
+    .into_iter()
+    .map(|(k, v)| parquet::file::metadata::KeyValue::new(k.to_owned(), v))
+    .collect();
+let props = parquet::file::properties::WriterProperties::builder()
+    .set_key_value_metadata(Some(kv))
+    .build();
 let file = std::fs::File::create(&path)?;
-let mut writer = ArrowWriter::try_new(file, batch.schema(), None)?;
+let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
 writer.write(&batch)?;
 writer.close()?;
 
-// Read back and compare fields against the spec-derived schema.
-let expected = to_arrow_schema(&spec)?;
+// Read back and validate against the spec before trusting any rows.
+// The reader drops top-level Arrow metadata, so plain validation
+// fails on the missing stamp; Stamped pairs the target with the
+// footer KV metadata that carries it.
 let file = std::fs::File::open(&path)?;
-let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+let footer = builder.metadata().clone();
+let reader = builder.build()?;
 let read_schema = reader.schema();
-let shape = |s: &schema_seal::arrow_schema::Schema| {
-    s.fields()
-        .iter()
-        .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
-        .collect::<Vec<_>>()
-};
-assert_eq!(shape(&read_schema), shape(&expected));
+assert!(validator.validate(read_schema.as_ref()).is_err());
+let footer_kv: Vec<(String, String)> = footer
+    .file_metadata()
+    .key_value_metadata()
+    .map(|kvs| {
+        kvs.iter()
+            .filter_map(|kv| kv.value.clone().map(|v| (kv.key.clone(), v)))
+            .collect()
+    })
+    .unwrap_or_default();
+validator.validate(&Stamped {
+    inner: read_schema.as_ref(),
+    metadata: footer_kv.as_slice(),
+})?;
 let read: Vec<_> = reader.collect::<Result<_, _>>()?;
+validator.validate(&Stamped {
+    inner: &read[0],
+    metadata: footer_kv.as_slice(),
+})?;
 assert_eq!(read.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
 let tickers = read[0]
     .column(0)

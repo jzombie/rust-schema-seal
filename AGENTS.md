@@ -34,9 +34,9 @@ be skipped on patches (applying them on a patch would corrupt
 2. `Cargo.lock`: regenerate with `cargo check --workspace`, then confirm
    the `name = "schema-seal"` entry reads the new version. Never
    hand-edit the lockfile version without running `cargo check`.
-3. `CHANGELOG.md`: rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`
-   (UTC date), then restore a fresh empty `## [Unreleased]` heading
-   above the new entry for the next cycle. Keep history rows (`0.1.1`,
+3. `CHANGELOG.md`: put `## [X.Y.Z] - YYYY-MM-DD` (UTC date) as the
+   newest entry directly below the preamble, with no section above it.
+   Keep history rows (`0.1.1`,
    `0.1.0`) untouched. Maintenance-only patch releases get one
    maintenance line
    ("No API, wire-format, or fingerprint changes."); additive `0.x`

@@ -154,6 +154,10 @@ pub struct Validator<'a, M = DefaultMapper> {
     fingerprint: String,
     mode: ValidationMode,
     stamp: StampPolicy,
+    // Read only by the Arrow `Validate` impls (`arrow` feature); in core
+    // builds JSON validation ignores it, but the slot must exist so
+    // `with_custom_mapper` has the same shape in every feature set.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
     mapper: M,
 }
 
@@ -235,6 +239,7 @@ impl<'a, M> Validator<'a, M> {
         self.stamp
     }
 
+    #[cfg(feature = "arrow")]
     pub(crate) fn mapper(&self) -> &M {
         &self.mapper
     }

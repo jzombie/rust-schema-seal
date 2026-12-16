@@ -755,6 +755,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_skips_gitignored_subdir() {
         // Gitignored trees under an ancestor `.git` (e.g. `target/`
         // output): `git check-ignore` reports them ignored, so commit
@@ -784,6 +788,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_skips_bare_repo() {
         // Bare repos are not worktrees: `rev-parse --is-inside-work-tree`
         // prints `false`, so commit binding skips.
@@ -807,6 +815,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_fails_closed_on_unreadable_git() {
         // A corrupt `.git` (gitfile format error, not "not a git
         // repository") must panic, never skip: unknown git failures are
@@ -827,6 +839,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_skips_without_git_worktree() {
         // Tarball / container builds: no `.git`, no commit to bind; must
         // skip, never fail. `assert_specs_committed` returns normally.
@@ -866,6 +882,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_passes_in_clean_repo_and_fails_when_dirty() {
         if std::process::Command::new("git")
             .arg("--version")

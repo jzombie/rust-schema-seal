@@ -1,0 +1,61 @@
+name: miri
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Ensure only one run per branch/PR at a time. If new commits are pushed,
+# older jobs will be automatically canceled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  miri:
+    name: miri (nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Miri cannot emulate the hardware SHA intrinsics sha2 selects at
+      # runtime (e.g. `llvm.aarch64.crypto.sha512h` on aarch64), so force
+      # sha2's portable soft backend for this job only. Native and
+      # published builds are unaffected.
+      RUSTFLAGS: '--cfg sha2_backend="soft"'
+      # Lift Miri's default isolation so the filesystem-backed tests
+      # (temp-dir trust stores, lockfile dumps) can run. Tests that spawn
+      # subprocesses cannot run under Miri at all and are excluded with
+      # `#[cfg_attr(miri, ignore)]` at the test site.
+      MIRIFLAGS: '-Zmiri-disable-isolation'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # nightly
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: miri
+
+      # Library unit tests, including the `arrow-array` batch tests whose
+      # `RecordBatch::new_unchecked` constructors hold the crate's only
+      # `unsafe` blocks.
+      - name: Miri (library, arrow-array)
+        run: cargo +nightly miri test --lib --features arrow-array
+
+      # Pure integration suites over the same feature set. Deliberately
+      # out of scope: `--features parquet` (C FFI via zstd-sys), the CLI
+      # and mint tests (subprocess / process-global cwd), and the
+      # fuzz/stress suites (interpreter runtime).
+      - name: Miri (coverage integration tests, arrow-array)
+        run: cargo +nightly miri test --test coverage_edges --test coverage_arrow --features arrow-array

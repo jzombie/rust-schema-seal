@@ -211,7 +211,7 @@ impl<'a, M: CustomTypeMapper> Validator<'a, M> {
     /// Assemble a [`RecordBatch`] from named `(column, array)` pairs,
     /// enforcing `spec` before assembly: `arrow_schema` is validated
     /// closed-world (strict column set/order, this validator's stamp
-    /// policy, and its custom mapper (the cached fingerprint makes the
+    /// policy, and its custom mapper; the cached fingerprint makes the
     /// stamp check exact), then each named array is type- and
     /// null-checked recursively. `arrow_schema` should be the sealed
     /// schema from [`crate::to_sealed_arrow_schema`] (with the same

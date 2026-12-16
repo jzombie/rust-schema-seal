@@ -1273,9 +1273,7 @@ for renderer in RENDERERS {
 # }
 ```
 
-The same spec pre-rendered by `cargo xtask` and rendered live
-below (regenerated from `examples/rendering_demo_markdown.rs` on
-every render, never hand-edited):
+Rendered output for the spec above:
 
 Demo.
 

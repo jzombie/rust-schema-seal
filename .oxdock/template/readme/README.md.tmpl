@@ -97,78 +97,6 @@ assert_eq!(spec.fingerprint_hex().len(), 64);
 # }
 ```
 
-Standalone versions of the custom-scalar and nested-table kinds, each
-rendered with `schema_to_svg`; the diagram for each spec sits right
-below its example:
-
-```rust
-# fn main() {
-use schema_seal::{schema_to_svg, ColumnSpec, LogicalType, TableSchema};
-
-fn holdings_custom_spec() -> TableSchema {
-    let cik = LogicalType::custom_with_params("cik", [("digits", "10")]);
-    TableSchema {
-        id: "holdings".into(),
-        version: "1".into(),
-        description: Some("Holdings with domain-typed CIK and CUSIP columns.".into()),
-        order_significant: true,
-        columns: vec![
-            ColumnSpec::new("manager_cik", cik.clone(), true, "Filer's zero-padded CIK."),
-            ColumnSpec::new("subject_cik", cik, true, "Subject company's zero-padded CIK."),
-            ColumnSpec::new("cusip", LogicalType::custom("cusip"), false, "9-character CUSIP."),
-        ],
-    }
-}
-let svg = schema_to_svg(&holdings_custom_spec());
-assert!(svg.starts_with("<svg"));
-assert!(svg.contains("manager_cik"), "{svg}");
-# }
-```
-![holdings schema: custom-typed cik and cusip columns](assets/holdings-custom.svg)
-
-```rust
-# fn main() {
-use schema_seal::{schema_to_svg, ColumnSpec, LogicalType, TableSchema};
-
-fn filings_spec() -> TableSchema {
-    TableSchema {
-        id: "filings".into(),
-        version: "1".into(),
-        description: Some("Filings with an embedded address table.".into()),
-        order_significant: true,
-        columns: vec![
-            ColumnSpec::new("ticker_symbol", LogicalType::Utf8, false, "Directory ticker."),
-            ColumnSpec::new(
-                "address",
-                LogicalType::Table {
-                    fields: vec![
-                        ColumnSpec::new("street", LogicalType::Utf8, true, "Street."),
-                        ColumnSpec::new(
-                            "geo",
-                            LogicalType::Table {
-                                fields: vec![
-                                    ColumnSpec::new("lat", LogicalType::Float64, true, "Lat."),
-                                    ColumnSpec::new("lon", LogicalType::Float64, true, "Lon."),
-                                ],
-                            },
-                            true,
-                            "Geo.",
-                        ),
-                    ],
-                },
-                true,
-                "Address.",
-            ),
-        ],
-    }
-}
-let svg = schema_to_svg(&filings_spec());
-assert!(svg.starts_with("<svg"));
-assert!(svg.contains("geo"), "{svg}");
-# }
-```
-![filings schema: nested Table column with embedded sub-table fields](assets/nested-tables.svg)
-
 ## Evolution: `diff` and `require_backward_compatible`
 
 Compatibility is the `BACKWARD_TRANSITIVE` rule: a new reader must read
@@ -404,14 +332,9 @@ tampered.unverified_schema_mut().columns[0].description =
     Some("Forged.".into());
 assert!(tampered.verify(&vk).is_err());
 
-// The same spec rendered as a diagram (shown below the block).
-let svg = schema_to_svg(&schema);
-assert!(svg.starts_with("<svg"));
-assert!(svg.contains("accession_number"), "{svg}");
 # Ok(())
 # }
 ```
-![tenk_raw schema: four flat Utf8 columns, only ticker_symbol and accession_number required](assets/tenk-raw.svg)
 
 New versions go through `seal_next` only. It requires the same `id`, a
 bumped canonical `version`, a strictly newer `sealed_at`, a valid new

@@ -1,23 +1,27 @@
 //! Optional `RecordBatch` validation/construction (`arrow-array` feature):
 //! the write-time counterpart to the `arrow` schema converters, so Parquet/
 //! Arrow producers don't each reimplement named-column assembly and
-//! per-batch enforcement against their [`TableSchema`].
+//! per-batch enforcement against their [`TableSchema`](crate::TableSchema).
 //!
-//! [`validate_record_batch`] enforces the spec against an assembled batch
-//! (schema via [`crate::validate_arrow_schema`], plus actual null counts
-//! for non-nullable columns). [`build_record_batch`] enforces the spec on
-//! named `(column, array)` pairs _before_ assembly, so a positional swap
-//! of same-type columns fails instead of shipping. Types use the default
-//! mapping (`Custom` defaults to `Utf8`, as in [`crate::to_arrow_type`]).
+//! Enforcement is the unified [`crate::Validator`] through
+//! `Validate<RecordBatch>` (schema contract plus recursive null checks:
+//! non-nullable `Table` fields inside valid structs, and null elements
+//! inside valid lists, mirroring JSON validation) and
+//! [`Validator::build_record_batch`], which enforces the spec on named
+//! `(column, array)` pairs _before_ assembly, so a positional swap of
+//! same-type columns fails instead of shipping. The validator's cached
+//! fingerprint, stamp policy, mode (strict for building), and
+//! custom-type mapper apply throughout - no separate
+//! `*_with_fingerprint` parameters.
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StructArray};
 use arrow_schema::Schema as ArrowSchema;
 
-use crate::arrow_mapping::validate_arrow_schema_with_fingerprint;
-use crate::validate::ValidationFailure;
-use crate::{to_arrow_type, ColumnSpec, TableSchema};
+use crate::arrow_mapping::{validate_arrow_schema_inner, CustomTypeMapper, MetadataMap, Stamped};
+use crate::validate::{Validate, ValidationFailure, ValidationMode, Validator};
+use crate::{to_arrow_type_with_custom, ColumnSpec, LogicalType, MAX_NESTING_DEPTH};
 
 fn validation_failure(path: impl Into<String>, message: impl Into<String>) -> ValidationFailure {
     ValidationFailure {
@@ -26,11 +30,21 @@ fn validation_failure(path: impl Into<String>, message: impl Into<String>) -> Va
     }
 }
 
-/// Per-array contract: exact `DataType` for the column's logical type, and
-/// no nulls in a non-nullable column.
-fn check_array(column: &ColumnSpec, array: &ArrayRef) -> Result<(), ValidationFailure> {
-    let expected = to_arrow_type(&column.logical_type)
-        .map_err(|e| validation_failure(column.name.clone(), e.to_string()))?;
+/// Per-array contract: exact `DataType` for the column's logical type
+/// (under `mapper`), and no nulls where the spec forbids them - checked
+/// recursively, mirroring JSON validation: a null inside a struct row
+/// that is itself null is ignored, a null in a non-nullable nested
+/// `Table` field of a valid struct fails, and a null element inside a
+/// valid list row fails (element nullability is not modeled).
+fn check_array<M: CustomTypeMapper>(
+    column: &ColumnSpec,
+    array: &ArrayRef,
+    mapper: &M,
+) -> Result<(), ValidationFailure> {
+    let expected = to_arrow_type_with_custom(&column.logical_type, |name, params| {
+        mapper.map_custom(name, params)
+    })
+    .map_err(|e| validation_failure(column.name.clone(), e.to_string()))?;
     if array.data_type() != &expected {
         return Err(validation_failure(
             column.name.clone(),
@@ -41,58 +55,35 @@ fn check_array(column: &ColumnSpec, array: &ArrayRef) -> Result<(), ValidationFa
             ),
         ));
     }
-    if !column.nullable && array.null_count() > 0 {
-        return Err(validation_failure(
-            column.name.clone(),
-            format!(
-                "non-nullable column `{}` contains {} null(s)",
-                column.name,
-                array.null_count()
-            ),
-        ));
-    }
-    Ok(())
+    check_column_values(column, array, None, 0, &column.name)
 }
 
-/// Enforce `spec` against an assembled batch: its schema via
-/// [`crate::validate_arrow_schema`], plus actual null counts for
-/// non-nullable columns. Re-fingerprints `spec` per call: per-batch
-/// callers should cache the digest and use
-/// [`validate_record_batch_with_fingerprint`].
-pub fn validate_record_batch(
-    spec: &TableSchema,
-    batch: &RecordBatch,
-) -> Result<(), ValidationFailure> {
-    validate_record_batch_with_fingerprint(spec, &spec.fingerprint_hex(), batch)
+fn row_is_null(array: &ArrayRef, i: usize) -> bool {
+    array.is_null(i)
 }
 
-/// [`validate_record_batch`] with a caller-cached `fingerprint_hex` (the
-/// caller guarantees it equals `spec.fingerprint_hex()`), so hot paths
-/// hashing once at startup pay no per-call SHA-256.
-pub fn validate_record_batch_with_fingerprint(
-    spec: &TableSchema,
-    fingerprint_hex: &str,
-    batch: &RecordBatch,
+/// Row-wise AND of the parent validity (rows already known valid) with
+/// this array's own validity bitmap.
+fn combined_validity(parent: Option<&[bool]>, array: &ArrayRef) -> Vec<bool> {
+    (0..array.len())
+        .map(|i| parent.is_none_or(|p| p[i]) && !row_is_null(array, i))
+        .collect()
+}
+
+fn check_column_values(
+    column: &ColumnSpec,
+    array: &ArrayRef,
+    parent_valid: Option<&[bool]>,
+    depth: usize,
+    path: &str,
 ) -> Result<(), ValidationFailure> {
-    let actual = batch.schema();
-    validate_arrow_schema_with_fingerprint(spec, fingerprint_hex, actual.as_ref())?;
-    // Schema validation passed, so every spec column resolves to exactly
-    // one batch column (positionally, or by name when unordered).
-    for (i, column) in spec.columns.iter().enumerate() {
-        if column.nullable {
-            continue;
-        }
-        let idx = if spec.order_significant {
-            i
-        } else {
-            actual
-                .index_of(&column.name)
-                .expect("schema validation matched every column by name")
-        };
-        let nulls = batch.column(idx).null_count();
+    if !column.nullable {
+        let nulls = (0..array.len())
+            .filter(|&i| parent_valid.is_none_or(|p| p[i]) && row_is_null(array, i))
+            .count();
         if nulls > 0 {
             return Err(validation_failure(
-                column.name.clone(),
+                path,
                 format!(
                     "non-nullable column `{}` contains {nulls} null(s)",
                     column.name
@@ -100,126 +91,249 @@ pub fn validate_record_batch_with_fingerprint(
             ));
         }
     }
+    check_values(&column.logical_type, array, parent_valid, depth, path)
+}
+
+fn check_values(
+    logical_type: &LogicalType,
+    array: &ArrayRef,
+    parent_valid: Option<&[bool]>,
+    depth: usize,
+    path: &str,
+) -> Result<(), ValidationFailure> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(validation_failure(
+            path,
+            format!("nesting depth {depth} exceeds max {MAX_NESTING_DEPTH}"),
+        ));
+    }
+    match logical_type {
+        LogicalType::Table { fields } => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| validation_failure(path, "expected struct array"))?;
+            let own_valid = combined_validity(parent_valid, array);
+            for (field, child) in fields.iter().zip(arr.columns()) {
+                check_column_values(
+                    field,
+                    child,
+                    Some(&own_valid),
+                    depth + 1,
+                    &format!("{path}.{}", field.name),
+                )?;
+            }
+            Ok(())
+        }
+        LogicalType::List { element } => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| validation_failure(path, "expected list array"))?;
+            let own_valid = combined_validity(parent_valid, array);
+            let values = arr.values();
+            let offsets = arr.value_offsets();
+            let mut expanded = vec![false; values.len()];
+            for row in 0..arr.len() {
+                if !own_valid[row] {
+                    continue;
+                }
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                for (offset, slot) in expanded[start..end].iter_mut().enumerate() {
+                    let idx = start + offset;
+                    *slot = true;
+                    if row_is_null(values, idx) {
+                        return Err(validation_failure(
+                            format!("{path}[{row}]"),
+                            "null list element",
+                        ));
+                    }
+                }
+            }
+            check_values(element, values, Some(&expanded), depth + 1, path)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_batch_with<'a, M: CustomTypeMapper>(
+    validator: &Validator<'a, M>,
+    batch: &RecordBatch,
+    stamp_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), ValidationFailure> {
+    let schema = batch.schema();
+    validate_arrow_schema_inner(
+        validator.spec(),
+        validator.fingerprint_hex(),
+        validator.mode(),
+        validator.stamp_policy(),
+        schema.as_ref(),
+        stamp_lookup,
+        validator.mapper(),
+    )?;
+    // Schema validation passed, so every present spec column resolves
+    // (positionally, or by name when unordered / open). Null checks -
+    // top-level and recursive - run over the values actually present.
+    for column in validator.spec().columns.iter() {
+        if let Ok(idx) = schema.index_of(&column.name) {
+            check_column_values(column, batch.column(idx), None, 0, &column.name)?;
+        }
+    }
     Ok(())
 }
 
-/// Assemble a [`RecordBatch`] from named `(column, array)` pairs, enforcing
-/// `spec` before assembly: `arrow_schema` validated against `spec`, then
-/// column count, names, exact `DataType`s, and non-nullability (null
-/// counts).
-///
-/// Positional name matching when `order_significant` is true (a transposed
-/// pair fails even though `RecordBatch::try_new` alone would accept
-/// same-type arrays); name lookup when false, assembling arrays in
-/// `arrow_schema.fields()` order so `arrays[i]` always binds to
-/// `arrow_schema.field(i)` (a valid unordered permutation's same-type
-/// columns are never transposed). Re-fingerprints `spec` per call:
-/// throughput-sensitive callers should cache the digest and use
-/// [`build_record_batch_with_fingerprint`]. `arrow_schema` should be the
-/// sealed schema from [`crate::to_sealed_arrow_schema`];
-/// `RecordBatch::try_new` still checks array lengths against it.
-pub fn build_record_batch(
-    spec: &TableSchema,
-    arrow_schema: Arc<ArrowSchema>,
-    named_columns: Vec<(&str, ArrayRef)>,
-) -> Result<RecordBatch, ValidationFailure> {
-    build_record_batch_with_fingerprint(spec, &spec.fingerprint_hex(), arrow_schema, named_columns)
+impl<M: CustomTypeMapper> Validate<RecordBatch> for Validator<'_, M> {
+    fn validate(&self, target: &RecordBatch) -> Result<(), ValidationFailure> {
+        let schema = target.schema();
+        let lookup = |key: &str| schema.metadata().get(key).cloned();
+        validate_batch_with(self, target, &lookup)
+    }
 }
 
-/// [`build_record_batch`] with a caller-cached `fingerprint_hex` (the
-/// caller guarantees it equals `spec.fingerprint_hex()`), so hot paths
-/// hashing once at startup pay no per-call SHA-256.
-pub fn build_record_batch_with_fingerprint(
-    spec: &TableSchema,
-    fingerprint_hex: &str,
-    arrow_schema: Arc<ArrowSchema>,
-    named_columns: Vec<(&str, ArrayRef)>,
-) -> Result<RecordBatch, ValidationFailure> {
-    // Validate the supplied schema first: an unsealed, mismatched, or
-    // nullability-relaxed `arrow_schema` must never produce a batch that
-    // then fails `validate_record_batch`. This also rejects duplicate
-    // column names in `spec` (see `validate_arrow_schema_with_fingerprint`).
-    validate_arrow_schema_with_fingerprint(spec, fingerprint_hex, arrow_schema.as_ref())?;
-    if named_columns.len() != spec.columns.len() {
-        return Err(validation_failure(
-            spec.id.clone(),
-            format!(
-                "expected {} columns, got {}",
-                spec.columns.len(),
-                named_columns.len()
-            ),
-        ));
+impl<M: CustomTypeMapper, S: MetadataMap> Validate<Stamped<'_, RecordBatch, S>>
+    for Validator<'_, M>
+{
+    fn validate(&self, target: &Stamped<'_, RecordBatch, S>) -> Result<(), ValidationFailure> {
+        let schema = target.inner.schema();
+        let lookup = |key: &str| {
+            target
+                .metadata
+                .get_meta(key)
+                .map(str::to_owned)
+                .or_else(|| schema.metadata().get(key).cloned())
+        };
+        validate_batch_with(self, target.inner, &lookup)
     }
-    {
-        use std::collections::HashSet;
-        let mut seen = HashSet::with_capacity(named_columns.len());
-        for (name, _) in &named_columns {
-            if !seen.insert(*name) {
-                return Err(validation_failure(
-                    (*name).to_string(),
-                    format!("duplicate column `{name}` in named columns"),
-                ));
-            }
-        }
-    }
+}
 
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(spec.columns.len());
-    if spec.order_significant {
-        for (idx, ((name, array), column)) in
-            named_columns.into_iter().zip(&spec.columns).enumerate()
+impl<'a, M: CustomTypeMapper> Validator<'a, M> {
+    /// Assemble a [`RecordBatch`] from named `(column, array)` pairs,
+    /// enforcing `spec` before assembly: `arrow_schema` is validated
+    /// closed-world (strict column set/order, this validator's stamp
+    /// policy, and its custom mapper - the cached fingerprint makes the
+    /// stamp check exact), then each named array is type- and
+    /// null-checked recursively. `arrow_schema` should be the sealed
+    /// schema from [`crate::to_sealed_arrow_schema`] (with the same
+    /// mapper, if any); assembly binds arrays in `arrow_schema` field
+    /// order so unordered specs never transpose same-type columns.
+    /// `RecordBatch::try_new` still checks array lengths.
+    pub fn build_record_batch(
+        &self,
+        arrow_schema: Arc<ArrowSchema>,
+        named_columns: Vec<(&str, ArrayRef)>,
+    ) -> Result<RecordBatch, ValidationFailure> {
+        let lookup = |key: &str| arrow_schema.metadata().get(key).cloned();
+        validate_arrow_schema_inner(
+            self.spec(),
+            self.fingerprint_hex(),
+            ValidationMode::Strict,
+            self.stamp_policy(),
+            arrow_schema.as_ref(),
+            &lookup,
+            self.mapper(),
+        )?;
+        let spec = self.spec();
+        if named_columns.len() != spec.columns.len() {
+            return Err(validation_failure(
+                spec.id.clone(),
+                format!(
+                    "expected {} columns, got {}",
+                    spec.columns.len(),
+                    named_columns.len()
+                ),
+            ));
+        }
         {
-            if name != column.name {
-                return Err(validation_failure(
-                    column.name.clone(),
-                    format!("column {idx} expected `{}`, got `{name}`", column.name),
-                ));
+            use std::collections::HashSet;
+            let mut seen = HashSet::with_capacity(named_columns.len());
+            for (name, _) in &named_columns {
+                if !seen.insert(*name) {
+                    return Err(validation_failure(
+                        (*name).to_string(),
+                        format!("duplicate column `{name}` in named columns"),
+                    ));
+                }
             }
-            check_array(column, &array)?;
-            arrays.push(array);
         }
-    } else {
-        // Assemble in `arrow_schema.fields()` order, not spec order:
-        // for an unordered spec the supplied schema may be any valid
-        // permutation, and `RecordBatch::try_new` checks `DataType`
-        // only, so spec-order arrays would silently transpose
-        // same-type columns against the permuted fields.
-        for field in arrow_schema.fields() {
-            let column = spec
-                .columns
-                .iter()
-                .find(|c| &c.name == field.name())
-                .ok_or_else(|| {
-                    validation_failure(
-                        field.name().clone(),
-                        format!("missing column `{}` in spec", field.name()),
-                    )
-                })?;
-            let array = named_columns
-                .iter()
-                .find(|(name, _)| *name == field.name())
-                .map(|(_, array)| array)
-                .ok_or_else(|| {
-                    validation_failure(
-                        field.name().clone(),
-                        format!("missing column `{}`", field.name()),
-                    )
-                })?;
-            check_array(column, array)?;
-            arrays.push(Arc::clone(array));
-        }
-    }
 
-    RecordBatch::try_new(arrow_schema, arrays)
-        .map_err(|e| validation_failure(spec.id.clone(), e.to_string()))
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(spec.columns.len());
+        if spec.order_significant {
+            for (idx, ((name, array), column)) in
+                named_columns.into_iter().zip(&spec.columns).enumerate()
+            {
+                if name != column.name {
+                    return Err(validation_failure(
+                        column.name.clone(),
+                        format!("column {idx} expected `{}`, got `{name}`", column.name),
+                    ));
+                }
+                check_array(column, &array, self.mapper())?;
+                arrays.push(array);
+            }
+        } else {
+            // Assemble in `arrow_schema.fields()` order, not spec order:
+            // for an unordered spec the supplied schema may be any valid
+            // permutation, and `RecordBatch::try_new` checks `DataType`
+            // only, so spec-order arrays would silently transpose
+            // same-type columns against the permuted fields.
+            for field in arrow_schema.fields() {
+                let column = spec
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == field.name())
+                    .ok_or_else(|| {
+                        validation_failure(
+                            field.name().clone(),
+                            format!("missing column `{}` in spec", field.name()),
+                        )
+                    })?;
+                let array = named_columns
+                    .iter()
+                    .find(|(name, _)| *name == field.name())
+                    .map(|(_, array)| array)
+                    .ok_or_else(|| {
+                        validation_failure(
+                            field.name().clone(),
+                            format!("missing column `{}`", field.name()),
+                        )
+                    })?;
+                check_array(column, array, self.mapper())?;
+                arrays.push(Arc::clone(array));
+            }
+        }
+
+        RecordBatch::try_new(arrow_schema, arrays)
+            .map_err(|e| validation_failure(spec.id.clone(), e.to_string()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::arrow_mapping::to_sealed_arrow_schema;
-    use crate::LogicalType;
+    use crate::{LogicalType, TableSchema};
     use arrow_array::{BooleanArray, StringArray};
     use arrow_schema::{DataType, Field};
+
+    fn build_record_batch(
+        spec: &TableSchema,
+        arrow_schema: Arc<ArrowSchema>,
+        cols: Vec<(&'static str, ArrayRef)>,
+    ) -> Result<RecordBatch, ValidationFailure> {
+        crate::Validator::strict(spec)
+            .expect("valid spec")
+            .build_record_batch(arrow_schema, cols)
+    }
+
+    fn validate_record_batch(
+        spec: &TableSchema,
+        batch: &RecordBatch,
+    ) -> Result<(), ValidationFailure> {
+        crate::Validator::strict(spec)
+            .expect("valid spec")
+            .validate(batch)
+    }
 
     fn spec(order_significant: bool) -> TableSchema {
         TableSchema {
@@ -260,9 +374,14 @@ mod tests {
         let batch = build_record_batch(&spec, sealed(&spec), valid_columns()).unwrap();
         assert_eq!(batch.num_rows(), 1);
         validate_record_batch(&spec, &batch).unwrap();
-        let fp = spec.fingerprint_hex();
-        validate_record_batch_with_fingerprint(&spec, &fp, &batch).unwrap();
-        let err = validate_record_batch_with_fingerprint(&spec, "00", &batch).unwrap_err();
+        let stamped = crate::Stamped {
+            inner: &batch,
+            metadata: [("schema_seal.fingerprint", Some("00"))].as_slice(),
+        };
+        let err = crate::Validator::strict(&spec)
+            .unwrap()
+            .validate(&stamped)
+            .unwrap_err();
         assert!(err.to_string().contains("schema_seal.fingerprint"), "{err}");
     }
 
@@ -402,14 +521,19 @@ mod tests {
         assert!(err.to_string().contains("duplicate"), "{err}");
 
         let ordered = spec(true);
-        let fp = ordered.fingerprint_hex();
-        let batch =
-            build_record_batch_with_fingerprint(&ordered, &fp, sealed(&ordered), valid_columns())
-                .unwrap();
+        let batch = build_record_batch(&ordered, sealed(&ordered), valid_columns()).unwrap();
         validate_record_batch(&ordered, &batch).unwrap();
-        let err =
-            build_record_batch_with_fingerprint(&ordered, "00", sealed(&ordered), valid_columns())
-                .unwrap_err();
+        let sealed_schema = sealed(&ordered);
+        let mut meta = sealed_schema.metadata().clone();
+        meta.insert(
+            crate::META_SCHEMA_SEAL_FINGERPRINT.to_string(),
+            "00".to_string(),
+        );
+        let tampered = Arc::new(ArrowSchema::new_with_metadata(
+            sealed_schema.fields().clone(),
+            meta,
+        ));
+        let err = build_record_batch(&ordered, tampered, valid_columns()).unwrap_err();
         assert!(err.to_string().contains("schema_seal.fingerprint"), "{err}");
     }
 
@@ -474,6 +598,205 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("non-nullable column `ticker` contains 1 null(s)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn open_batch_rejects_duplicate_actual_columns() {
+        let spec = spec(true);
+        let open = crate::Validator::open(&spec).unwrap();
+        let sealed_schema = sealed(&spec);
+        let mut fields: Vec<Field> = sealed_schema
+            .fields()
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+        fields.push(Field::new("ticker", DataType::Int64, false));
+        let dup_schema = Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            sealed_schema.metadata().clone(),
+        ));
+        let batch = RecordBatch::try_new(
+            dup_schema,
+            vec![
+                utf8(vec![Some("AAPL")]),
+                utf8(vec![Some("0000320193")]),
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+                Arc::new(arrow_array::Int64Array::from(vec![7])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let err = open.validate(&batch).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(err.to_string().contains("ticker"), "{err}");
+    }
+
+    #[test]
+    fn nested_nulls_recurse_into_struct_and_list() {
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![
+                ColumnSpec::new(
+                    "address",
+                    LogicalType::Table {
+                        fields: vec![
+                            ColumnSpec::new("street", LogicalType::Utf8, true, "S."),
+                            ColumnSpec::new("zip", LogicalType::Utf8, false, "Z."),
+                        ],
+                    },
+                    true,
+                    "A.",
+                ),
+                ColumnSpec::new(
+                    "tags",
+                    LogicalType::List {
+                        element: Box::new(LogicalType::Utf8),
+                    },
+                    true,
+                    "T.",
+                ),
+            ],
+        };
+        let validator = crate::Validator::strict(&spec).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&spec).unwrap());
+        let addr_fields = || {
+            arrow_schema::Fields::from(vec![
+                Field::new("street", DataType::Utf8, true),
+                Field::new("zip", DataType::Utf8, false),
+            ])
+        };
+        let list_field = || Arc::new(Field::new("element", DataType::Utf8, false));
+        let tags_ok = || {
+            Arc::new(ListArray::new(
+                list_field(),
+                arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0, 1])),
+                Arc::new(StringArray::from(vec!["x"])) as ArrayRef,
+                None,
+            )) as ArrayRef
+        };
+
+        // Valid struct row with a null in the non-nullable `zip` fails.
+        // SAFETY: fields match the columns and all lengths are 1; the
+        // unchecked constructor is required because `StructArray::new`
+        // itself rejects unmasked nulls in non-nullable fields, which
+        // is exactly the invalid data under test (as read from a file).
+        let addr_bad = Arc::new(unsafe {
+            StructArray::new_unchecked(
+                addr_fields(),
+                vec![
+                    Arc::new(StringArray::from(vec![Some("Main")])) as ArrayRef,
+                    Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+                ],
+                None,
+            )
+        }) as ArrayRef;
+        let err = validator
+            .build_record_batch(
+                Arc::clone(&sealed_schema),
+                vec![("address", addr_bad), ("tags", tags_ok())],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("zip"), "{err}");
+
+        // Null struct row: nested nulls are ignored, like JSON.
+        let addr_null = Arc::new(StructArray::new(
+            addr_fields(),
+            vec![
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            ],
+            Some([false].into_iter().collect()),
+        )) as ArrayRef;
+        let batch = validator
+            .build_record_batch(
+                Arc::clone(&sealed_schema),
+                vec![("address", addr_null), ("tags", tags_ok())],
+            )
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // Null element inside a valid list row fails (JSON parity).
+        // SAFETY: offsets are monotone and in bounds for the 2 values;
+        // unchecked because `ListArray::new` rejects the null element
+        // under test (as read from a file).
+        let tags_bad = Arc::new(unsafe {
+            ListArray::new_unchecked(
+                list_field(),
+                arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0, 2])),
+                Arc::new(StringArray::from(vec![Some("x"), None])) as ArrayRef,
+                None,
+            )
+        }) as ArrayRef;
+        let addr_ok = Arc::new(StructArray::new(
+            addr_fields(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("Main")])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["12345"])) as ArrayRef,
+            ],
+            None,
+        )) as ArrayRef;
+        let err = validator
+            .build_record_batch(
+                sealed_schema,
+                vec![("address", addr_ok), ("tags", tags_bad)],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("null list element"), "{err}");
+    }
+
+    #[test]
+    fn build_with_custom_mapper_uses_it_for_schema_and_arrays() {
+        fn cik_mapper(
+            name: &str,
+            _params: &std::collections::BTreeMap<String, String>,
+        ) -> Option<DataType> {
+            (name == "cik").then_some(DataType::Int64)
+        }
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "cik",
+                LogicalType::custom_with_params("cik", [("digits", "10")]),
+                true,
+                "C.",
+            )],
+        };
+        let schema = crate::to_sealed_arrow_schema_with_custom(&spec, cik_mapper).unwrap();
+        let validator = crate::Validator::strict(&spec)
+            .unwrap()
+            .with_custom_mapper(cik_mapper);
+        let batch = validator
+            .build_record_batch(
+                Arc::new(schema),
+                vec![(
+                    "cik",
+                    Arc::new(arrow_array::Int64Array::from(vec![42])) as ArrayRef,
+                )],
+            )
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // The default (Utf8) mapper rejects the Int64-mapped schema.
+        let plain = crate::Validator::strict(&spec).unwrap();
+        let schema = crate::to_sealed_arrow_schema_with_custom(&spec, cik_mapper).unwrap();
+        let err = plain
+            .build_record_batch(
+                Arc::new(schema),
+                vec![(
+                    "cik",
+                    Arc::new(arrow_array::Int64Array::from(vec![42])) as ArrayRef,
+                )],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expected Utf8, got Int64"),
             "{err}"
         );
     }

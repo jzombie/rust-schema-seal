@@ -13,18 +13,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `to_sealed_arrow_schema` / `to_sealed_arrow_schema_with_custom` (base
   fields + `description` field metadata + `schema_seal.id` / `.version` /
   `.fingerprint` top-level stamp; `to_arrow_schema` unchanged),
-  `validate_arrow_schema` / `validate_arrow_schema_with_fingerprint`, and
-  the `META_SCHEMA_SEAL_*` / `FIELD_METADATA_DESCRIPTION` key constants.
-- `arrow-array` feature: `validate_record_batch` /
-  `validate_record_batch_with_fingerprint` (schema + null counts) and
-  `build_record_batch` / `build_record_batch_with_fingerprint`
-  (named-column assembly against a spec; build validates the supplied
-  Arrow schema against the spec and, for unordered specs, binds arrays
-  in Arrow schema field order).
+  `TableSchema::seal_metadata`, and the `META_SCHEMA_SEAL_*` /
+  `FIELD_METADATA_DESCRIPTION` key constants.
+- Unified validation: `Validator` (compiled once per spec - validates
+  the spec and caches the fingerprint; `Validator::strict` / `::open`
+  plus `.with_stamp(StampPolicy)` and `.with_custom_mapper(..)`) and the
+  `Validate<T>` trait for JSON values, Arrow schemas, record batches,
+  and `Stamped` targets (external metadata with schema-metadata
+  fallback); `validator.build_record_batch(..)` under `arrow-array`,
+  and `validator.validate_struct(..)` for struct conformance.
+- `arrow-array` feature: batch validation recurses null checks into
+  nested struct fields and list elements (JSON parity), `Open` mode
+  tolerates extra and missing-nullable Arrow columns, and batch
+  assembly validates the supplied Arrow schema and binds unordered
+  arrays in Arrow schema field order.
+- `parquet` feature: `MetadataMap` for Parquet footer metadata plus
+  `parquet_glue::seal_writer_properties`, so the stamp round-trips
+  through Parquet files whose readers drop Arrow schema metadata.
 - `TableSchema::verify_lockfile_json` for keyless startup lockfile checks,
   with `SealError::LockfileDrift` / `SealError::InvalidSchema` failures.
 - Breaking (crate-minor for 0.x): `SealError` gains the `LockfileDrift`
   variant, so downstream exhaustive matches on `SealError` must add an arm.
+- Breaking (crate-minor for 0.x): the combinatorial free functions
+  `validate_json_against_schema{,_strict,_with_mode}`,
+  `validate_column{,_strict,_with_mode}`,
+  `validate_logical_type{,_strict,_with_mode}`,
+  `validate_arrow_schema{,_with_fingerprint}`,
+  `validate_record_batch{,_with_fingerprint}`, and
+  `build_record_batch{,_with_fingerprint}` are removed; use
+  `Validator` + `Validate` (and `TableSchema::validator()`) instead.
 
 ## [0.2.1] - 2026-12-15
 

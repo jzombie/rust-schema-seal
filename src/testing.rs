@@ -270,15 +270,15 @@ pub fn assert_chain_compatible(dir: &Path) {
 }
 
 /// Assert a serializable sample conforms closed-world to `spec`: serialize
-/// to [`serde_json::Value`] and require
-/// [`validate_json_against_schema_strict`](crate::validate::validate_json_against_schema_strict).
+/// to [`serde_json::Value`] and require strict validation via
+/// [`validate_struct`](crate::validate::Validator::validate_struct).
 /// One call per struct-drift test - the strict recursion lives upstream,
 /// downstream repos never copy-paste [`LogicalType`](crate::LogicalType) traversal.
 pub fn assert_struct_conforms<T: serde::Serialize>(spec: &TableSchema, sample: &T) {
-    crate::validate_schema(spec).unwrap_or_else(|e| panic!("invalid schema `{}`: {e}", spec.id));
-    let value = serde_json::to_value(sample)
-        .unwrap_or_else(|e| panic!("serialize {} sample: {e}", spec.id));
-    crate::validate::validate_json_against_schema_strict(spec, &value)
+    let validator = crate::validate::Validator::strict(spec)
+        .unwrap_or_else(|e| panic!("invalid schema `{}`: {e}", spec.id));
+    validator
+        .validate_struct(sample)
         .unwrap_or_else(|e| panic!("{} sample violates locked schema: {e}", spec.id));
 }
 

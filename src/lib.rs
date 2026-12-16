@@ -70,6 +70,7 @@ pub mod testing;
 /// [`TableSchema`] (read/write-path counterpart to [`diff`]). See
 /// [`validate`] for representation rules.
 pub mod validate;
+pub use validate::{DefaultMapper, StampPolicy, Validate, ValidationMode, Validator};
 
 // ── Optional Arrow mapping (default-off `arrow` feature) ─────────────────────
 // The shared `LogicalType -> arrow-schema` converter. Kept in its own module
@@ -81,9 +82,9 @@ pub mod arrow_mapping;
 pub use arrow_mapping::{
     to_arrow_field, to_arrow_field_with_custom, to_arrow_schema, to_arrow_schema_with_custom,
     to_arrow_type, to_arrow_type_with_custom, to_sealed_arrow_schema,
-    to_sealed_arrow_schema_with_custom, validate_arrow_schema,
-    validate_arrow_schema_with_fingerprint, FIELD_METADATA_DESCRIPTION,
-    META_SCHEMA_SEAL_FINGERPRINT, META_SCHEMA_SEAL_ID, META_SCHEMA_SEAL_VERSION,
+    to_sealed_arrow_schema_with_custom, CustomTypeMapper, MetadataMap, Stamped,
+    FIELD_METADATA_DESCRIPTION, META_SCHEMA_SEAL_FINGERPRINT, META_SCHEMA_SEAL_ID,
+    META_SCHEMA_SEAL_VERSION,
 };
 /// Re-exported so downstream crates can name `DataType`/`Field`/`Schema`
 /// without adding (and version-drifting) their own `arrow-schema` dependency.
@@ -96,11 +97,11 @@ pub use arrow_schema;
 // enforcement. See the module docs for semantics.
 #[cfg(feature = "arrow-array")]
 pub mod arrow_batch;
-#[cfg(feature = "arrow-array")]
-pub use arrow_batch::{
-    build_record_batch, build_record_batch_with_fingerprint, validate_record_batch,
-    validate_record_batch_with_fingerprint,
-};
+
+/// Optional Parquet footer glue (`parquet` feature): stamp-aware
+/// `MetadataMap` for `FileMetaData` plus `seal_writer_properties`.
+#[cfg(feature = "parquet")]
+pub mod parquet_glue;
 
 // ── Logical types ────────────────────────────────────────────────────────────
 
@@ -465,6 +466,14 @@ impl TableSchema {
     /// Column index by name (respects `order_significant` callers).
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
+    }
+
+    /// Compile a strict [`Validator`] for this spec (validates the spec
+    /// and caches the fingerprint once). Equivalent to
+    /// `Validator::strict(self)`; use `Validator::open(self)` for
+    /// reader-side open-world validation.
+    pub fn validator(&self) -> Result<Validator<'_>, SealError> {
+        Validator::strict(self)
     }
 
     /// Verify this compiled spec against a committed lockfile's JSON: the

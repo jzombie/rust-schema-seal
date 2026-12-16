@@ -19,7 +19,8 @@ use arrow::datatypes::{DataType, Field, Fields};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use schema_seal::{
-    to_arrow_schema, ColumnSpec, LogicalType, SchemaMetadata, SealedFile, TableSchema,
+    to_arrow_schema, ColumnSpec, LogicalType, SchemaMetadata, SealedFile, StampPolicy, TableSchema,
+    Validate, Validator,
 };
 use std::sync::Arc;
 
@@ -108,12 +109,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("wrote {} ({} rows)", out.display(), batch.num_rows());
 
     // 5. Read back, enforcing the lock: the file schema must match the sealed
-    //    spec before any row is trusted — drift fails the run.
+    //    spec before any row is trusted - drift fails the run. This file was
+    //    written from the unstamped schema, and Parquet readers drop
+    //    top-level Arrow metadata on read-back anyway, so the stamp policy
+    //    is Ignore here; with a stamped footer, validate a `Stamped`
+    //    target carrying the footer metadata instead.
     let file = std::fs::File::open(&out)?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
-    if reader.schema().as_ref() != arrow_schema_ref.as_ref() {
-        return Err("parquet file schema drifted from sealed spec".into());
-    }
+    Validator::strict(&verified)?
+        .with_stamp(StampPolicy::Ignore)
+        .validate(reader.schema().as_ref())?;
     let read: Vec<RecordBatch> = reader.collect::<Result<_, _>>()?;
     assert_eq!(read.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     let tickers = read[0]

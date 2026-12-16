@@ -356,6 +356,17 @@ pub fn to_sealed_arrow_schema_with_custom(
     custom: impl Fn(&str, &BTreeMap<String, String>) -> Option<DataType>,
 ) -> Result<ArrowSchema, SealError> {
     let derived = to_arrow_schema_with_custom(spec, custom)?;
+    attach_descriptions_and_stamp(spec, derived)
+}
+
+/// Positional description attach + seal stamp over an already-derived
+/// schema. Split out so the mismatch guards below are unit-testable with
+/// a hand-built `derived` schema (the production converter derives from
+/// the same spec, so the guards can never fire through it).
+fn attach_descriptions_and_stamp(
+    spec: &TableSchema,
+    derived: ArrowSchema,
+) -> Result<ArrowSchema, SealError> {
     // The description attach below is positional: refuse (instead of
     // silently misattaching) if the base converter ever changes field
     // count, order, or names.
@@ -1291,5 +1302,41 @@ mod tests {
         assert_eq!(pairs[0].0, META_SCHEMA_SEAL_ID);
         assert_eq!(pairs[1].0, META_SCHEMA_SEAL_VERSION);
         assert_eq!(pairs[2].0, META_SCHEMA_SEAL_FINGERPRINT);
+    }
+
+    #[test]
+    fn sealed_attach_guards_reject_mismatched_derived_schemas() {
+        // The production converter derives from the same spec, so these
+        // guards can only fire on a mismatched hand-built schema; the
+        // helper is exercised directly to prove it refuses instead of
+        // silently misattaching descriptions.
+        let spec = seal_spec(true);
+        let too_few = ArrowSchema::new(vec![Field::new("cik", DataType::Utf8, true)]);
+        let err = attach_descriptions_and_stamp(&spec, too_few).unwrap_err();
+        assert!(err.to_string().contains("changed field count"), "{err}");
+        let renamed = ArrowSchema::new(vec![
+            Field::new("other", DataType::Utf8, false),
+            Field::new("cik", DataType::Utf8, true),
+            Field::new("adequate", DataType::Boolean, false),
+        ]);
+        let err = attach_descriptions_and_stamp(&spec, renamed).unwrap_err();
+        assert!(err.to_string().contains("reordered fields"), "{err}");
+    }
+
+    #[test]
+    fn expected_data_type_surfaces_over_depth_conversion_errors() {
+        // Unreachable through `Validator` (construction rejects over-deep
+        // specs), so call the shared helper directly: the conversion
+        // error must surface as a `ValidationFailure`, not a panic.
+        let spec = seal_spec(true);
+        let mut deep = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep = LogicalType::List {
+                element: Box::new(deep),
+            };
+        }
+        let column = col("deep", deep);
+        let err = expected_data_type(&spec, &column, &crate::DefaultMapper).unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 }

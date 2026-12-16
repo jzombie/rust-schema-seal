@@ -1294,4 +1294,52 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn schema_gates_cover_hashset_uniqueness_and_depth_branches() {
+        // The `>32` HashSet path in `check_unique_columns`: unique set
+        // passes whole-loop, a buried duplicate fails inside the loop.
+        let cols: Vec<ColumnSpec> = (0..40)
+            .map(|i| col(&format!("c{i:02}"), LogicalType::Utf8, false))
+            .collect();
+        check_unique_columns("big", &cols).unwrap();
+        let mut dup = cols.clone();
+        dup[39].name = dup[0].name.clone();
+        let err = check_unique_columns("big", &dup).expect_err("buried duplicate must fail");
+        assert!(err.message.contains("duplicate column name `c00`"), "{err}");
+
+        // `check_schema_depth` over-depth guards for both containers, so
+        // the bare-type shims reject before the value walker runs.
+        let mut deep_list = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep_list = LogicalType::List {
+                element: Box::new(deep_list),
+            };
+        }
+        let err = check_schema_depth("t", &deep_list).expect_err("depth-17 list must fail");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        let mut deep_table = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep_table = LogicalType::Table {
+                fields: vec![col("x", deep_table, false)],
+            };
+        }
+        let err = check_schema_depth("t", &deep_table).expect_err("depth-17 table must fail");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        // Shallow containers pass the gate.
+        check_schema_depth(
+            "t",
+            &LogicalType::List {
+                element: Box::new(LogicalType::Utf8),
+            },
+        )
+        .unwrap();
+        check_schema_depth(
+            "t",
+            &LogicalType::Table {
+                fields: vec![col("x", LogicalType::Utf8, false)],
+            },
+        )
+        .unwrap();
+    }
 }

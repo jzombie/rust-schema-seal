@@ -800,4 +800,40 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn defensive_guards_fire_on_forced_mismatched_arrays() {
+        // Unreachable through `Validator` (construction + schema checks
+        // fire first), so exercise the private workers directly: depth
+        // cap and container downcasts must fail closed, never panic.
+        let array: ArrayRef = Arc::new(BooleanArray::from(vec![true])) as ArrayRef;
+        let mut deep = LogicalType::Utf8;
+        for _ in 0..=MAX_NESTING_DEPTH {
+            deep = LogicalType::List {
+                element: Box::new(deep),
+            };
+        }
+        let column = ColumnSpec::new("deep", deep, true, "D.");
+        let err = check_array(&column, &array, &crate::DefaultMapper).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let err = check_values(
+            &LogicalType::Utf8,
+            &array,
+            None,
+            MAX_NESTING_DEPTH + 1,
+            "deep",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
+        let table = LogicalType::Table {
+            fields: vec![ColumnSpec::new("x", LogicalType::Utf8, true, "X.")],
+        };
+        let err = check_values(&table, &array, None, 0, "t").unwrap_err();
+        assert!(err.to_string().contains("expected struct array"), "{err}");
+        let list = LogicalType::List {
+            element: Box::new(LogicalType::Int32),
+        };
+        let err = check_values(&list, &array, None, 0, "l").unwrap_err();
+        assert!(err.to_string().contains("expected list array"), "{err}");
+    }
 }

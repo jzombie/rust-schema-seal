@@ -933,12 +933,12 @@ fn check_timestamp(sealed_at: &str) -> Result<(), SealError> {
         return Err(err());
     }
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => unreachable!(),
+    // `month` is range-checked to 1..=12 above, so the table index is exact.
+    const DAYS_IN_MONTH: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let max_day = if month == 2 && leap {
+        29
+    } else {
+        DAYS_IN_MONTH[(month - 1) as usize]
     };
     if day == 0 || day > max_day {
         return Err(err());
@@ -4768,5 +4768,38 @@ mod tests {
             ),
             "corrupt lockfile must be InvalidSchema"
         );
+    }
+
+    #[test]
+    fn diff_nested_depth_guards_return_silently_past_max() {
+        // Past `MAX_NESTING_DEPTH` the nested diff returns without
+        // pushing leaf-level reasons: the structural defect pass in
+        // `diff` already reports the depth violation itself.
+        let over = MAX_NESTING_DEPTH + 1;
+        let mut breaking = Vec::new();
+        let list_old = LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        };
+        let list_new = LogicalType::List {
+            element: Box::new(LogicalType::Int64),
+        };
+        diff_nested_logical_types(&list_old, &list_new, "c", over, &mut breaking);
+        assert!(breaking.is_empty(), "{breaking:?}");
+        let table_old = LogicalType::Table {
+            fields: vec![ColumnSpec::new("x", LogicalType::Utf8, true, "X.")],
+        };
+        let table_new = LogicalType::Table {
+            fields: vec![ColumnSpec::new("x", LogicalType::Int64, true, "X.")],
+        };
+        diff_nested_logical_types(&table_old, &table_new, "c", over, &mut breaking);
+        assert!(breaking.is_empty(), "{breaking:?}");
+        diff_nested_fields(
+            &[ColumnSpec::new("x", LogicalType::Utf8, true, "X.")],
+            &[ColumnSpec::new("x", LogicalType::Int64, true, "X.")],
+            "c",
+            over,
+            &mut breaking,
+        );
+        assert!(breaking.is_empty(), "{breaking:?}");
     }
 }

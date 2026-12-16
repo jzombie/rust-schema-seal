@@ -15,7 +15,7 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 
 **Contents**
 
-{{ DEFER::DEFER("MARKDOWN::TOC", [{min_level: 2, max_level: 2, format: "tree"}]) }}
+{{ DEFER::DEFER("MARKDOWN::TOC", [{min_level: 2, max_level: 3, format: "tree"}]) }}
 ## Installation
 
 ```toml
@@ -169,7 +169,233 @@ assert!(svg.contains("geo"), "{svg}");
 ```
 ![filings schema: nested Table column with embedded sub-table fields](assets/nested-tables.svg)
 
-## Sealing with a raw key: seal, verify, pin, persist
+## Evolution: `diff` and `require_backward_compatible`
+
+Compatibility is the `BACKWARD_TRANSITIVE` rule: a new reader must read
+every older row. `diff` returns `NoChange`, `Minor`, or `Major`;
+`require_backward_compatible` turns that into a gate. Representative
+verdicts are asserted in code below, including the sharp edges
+(backward-only relaxation, widening as `Major`, rename as
+remove-plus-add); the exhaustive case matrix lives in the test suite:
+
+```rust
+# fn main() {
+// BACKWARD_TRANSITIVE: a new reader must read every older row.
+use schema_seal::{
+    diff, require_backward_compatible, ColumnSpec, Compatibility, LogicalType,
+    TableSchema,
+};
+
+fn bumped(spec: &TableSchema) -> TableSchema {
+    let mut next = spec.clone();
+    next.version = "2".into();
+    next
+}
+
+let v1 = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: None,
+    order_significant: true,
+    columns: vec![
+        ColumnSpec::new("ticker", LogicalType::Utf8, false, "Ticker."),
+        ColumnSpec::new("shares", LogicalType::Int32, true, "Shares."),
+    ],
+};
+
+// NoChange: identical contract, ignoring the version number.
+assert_eq!(diff(&v1, &bumped(&v1)), Compatibility::NoChange);
+
+// Minor: appended nullable column at the end (ordered spec).
+let mut minor = bumped(&v1);
+minor
+    .columns
+    .push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
+assert_eq!(diff(&v1, &minor), Compatibility::Minor);
+require_backward_compatible(&v1, &minor).expect("minor passes");
+assert!(Compatibility::Minor.is_backward_compatible());
+assert!(!Compatibility::Minor.is_breaking());
+
+// Minor: top-level nullable relaxation `false -> true` is
+// backward-only (new readers accept old rows; old readers may not
+// accept new rows).
+let mut relaxed = bumped(&v1);
+relaxed.columns[0].nullable = true;
+assert_eq!(diff(&v1, &relaxed), Compatibility::Minor);
+
+// Major (representative cases): removal, rename, and type change -
+// even lossless widening.
+let mut removed = bumped(&v1);
+removed.columns.pop();
+assert!(matches!(diff(&v1, &removed), Compatibility::Major { .. }));
+
+let mut renamed = bumped(&v1);
+renamed.columns[0].name = "symbol".into();
+match diff(&v1, &renamed) {
+    Compatibility::Major { breaking } => {
+        assert!(breaking.iter().any(|m| m.contains("removed column `ticker`")));
+        assert!(breaking.iter().any(|m| m.contains("added column `symbol`")));
+    }
+    other => panic!("rename must be Major, got {other:?}"),
+}
+
+let mut widened = bumped(&v1);
+widened.columns[1].logical_type = LogicalType::Int64;
+match diff(&v1, &widened) {
+    Compatibility::Major { breaking } => {
+        assert!(breaking.iter().any(|m| m.contains("type changed")));
+    }
+    other => panic!("widening must be Major, got {other:?}"),
+}
+
+// Major: a difference inside a nested table (rename here).
+let nested_v1 = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: None,
+    order_significant: true,
+    columns: vec![ColumnSpec::new(
+        "address",
+        LogicalType::Table {
+            fields: vec![
+                ColumnSpec::new("street", LogicalType::Utf8, false, "Street."),
+                ColumnSpec::new("zip", LogicalType::Utf8, true, "ZIP."),
+            ],
+        },
+        true,
+        "Address.",
+    )],
+};
+let mut nested_renamed = bumped(&nested_v1);
+if let LogicalType::Table { fields } = &mut nested_renamed.columns[0].logical_type {
+    fields[0].name = "road".into();
+}
+assert!(matches!(
+    diff(&nested_v1, &nested_renamed),
+    Compatibility::Major { .. }
+));
+
+// The gate rejects a Major case with its breaking reasons.
+let reasons = require_backward_compatible(&v1, &removed).unwrap_err();
+assert!(!reasons.is_empty());
+assert!(Compatibility::Major { breaking: reasons }.is_breaking());
+# }
+```
+
+How to version a dataset, using the verdicts shown above: `NoChange`
+means seal nothing (re-seal only for key rotation, via `seal_next` at a
+bumped version in the sealing example); `Minor` means bump `version`
+and cut the next seal with `seal_next`; `Major` means do not bump -
+start a new `id` with `seal` instead of bumping it in place.
+Upgrade consumers before producers: new readers read old rows, but old
+readers may not read new rows (the nullable-relaxation case), so a
+`Minor` step can still need reader-side adaptation.
+
+## Keyless drift locking (no keys, no signatures)
+
+Code is the source of truth and `schemas/<id>.v<version>.json` is the
+lock. Dump specs to lockfiles, check a compiled spec against lockfile
+JSON at startup, and gate every test run:
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use schema_seal::testing::{
+    assert_chain_compatible, assert_lockfiles_match, assert_specs_committed,
+    dump_specs_to_dir, lockfile_path,
+};
+use schema_seal::{ColumnSpec, LogicalType, SealError, TableSchema};
+
+let spec = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: None,
+    order_significant: true,
+    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
+};
+let mut v2 = spec.clone();
+v2.version = "2".into();
+v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Optional."));
+
+let dir = std::env::temp_dir().join(format!(
+    "schema-seal-readme-keyless-{}",
+    std::process::id()
+));
+let _ = std::fs::remove_dir_all(&dir);
+dump_specs_to_dir(&[spec.clone(), v2.clone()], &dir).expect("dump");
+
+// Startup check: compiled spec vs committed lockfile JSON.
+let lock_text = std::fs::read_to_string(lockfile_path(&dir, &spec))?;
+spec.verify_lockfile_json(&lock_text)?;
+assert!(matches!(
+    v2.verify_lockfile_json(&lock_text),
+    Err(SealError::LockfileDrift { .. })
+));
+assert!(matches!(
+    spec.verify_lockfile_json("{not json"),
+    Err(SealError::InvalidSchema(_))
+));
+
+// Per-run gates: bytes match, chain steps stay backward-compatible, and
+// lockfiles are committed. The committed check takes a repo root and the
+// lockfile subdir (for example `Path::new(".")` and `"schemas"`); here
+// the temp dir is not a git worktree, so it skips cleanly by design.
+assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir);
+assert_chain_compatible(&dir);
+assert_specs_committed(&[spec.clone()], &dir, ".");
+
+let _ = std::fs::remove_dir_all(&dir);
+# Ok(())
+# }
+```
+
+Signed lockfiles work the same way in tests: `mint_lock` cuts or
+re-cuts a sealed file, and `check_lock` verifies it against the
+code-derived spec on normal runs:
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use schema_seal::testing::{check_lock, mint_lock};
+use schema_seal::{ColumnSpec, LogicalType, SigningKey, TableSchema};
+
+let sk = SigningKey::from_bytes(&[7u8; 32]);
+let spec = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: None,
+    order_significant: true,
+    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
+};
+let dir = std::env::temp_dir().join(format!(
+    "schema-seal-readme-checklock-{}",
+    std::process::id()
+));
+let path = dir.join("demo.v1.sealed.json");
+
+let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
+minted.verify(&sk.verifying_key())?;
+check_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
+
+// Re-cut in place after a compatible spec bump: `mint_lock` seals the
+// next version over the existing file.
+let mut v2 = spec.clone();
+v2.version = "2".into();
+v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
+let reminted = mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
+reminted.verify(&sk.verifying_key())?;
+check_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
+
+let mut drifted = spec.clone();
+drifted.columns.clear();
+assert!(check_lock(&path, &drifted, &sk, "2026-01-01T00:00:00Z").is_err());
+
+let _ = std::fs::remove_dir_all(&dir);
+# Ok(())
+# }
+```
+
+## Signing and trust stores (optional)
+
+### Sealing with a raw key: seal, verify, pin, persist
 
 `SealedFile::seal` signs the canonical envelope; `verify` checks it
 against a verifying key. The same block shows pinned verification, a
@@ -293,7 +519,7 @@ assert!(matches!(
 # }
 ```
 
-## Trust store: anchor, scope, and status enforcement
+### Trust store: anchor, scope, and status enforcement
 
 `TrustStore::load` reads a `trusted_keys/` directory (`keys.json` plus
 one `<key_id>.pub.hex` per key) and cross-checks filename, manifest,
@@ -403,109 +629,18 @@ let _ = std::fs::remove_dir_all(&root);
 # }
 ```
 
-## Keyless drift locking (no keys, no signatures)
+## Runtime validation
 
-Code is the source of truth and `schemas/<id>.v<version>.json` is the
-lock. Dump specs to lockfiles, check a compiled spec against lockfile
-JSON at startup, and gate every test run:
+Every runtime target validates through one compiled `Validator` and the
+`Validate<T>` trait: compile once with `Validator::strict` (closed-world,
+for writers) or `Validator::open` (readers tolerate extra columns and
+missing nullable ones), and the spec fingerprint is cached at construction
+instead of recomputed per call. JSON values and Rust structs are always
+available; Arrow schemas, record batches, and Parquet read-backs validate
+through the same `Validator` under the `arrow`, `arrow-array`, and
+`parquet` features.
 
-```rust
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-use schema_seal::testing::{
-    assert_chain_compatible, assert_lockfiles_match, assert_specs_committed,
-    dump_specs_to_dir, lockfile_path,
-};
-use schema_seal::{ColumnSpec, LogicalType, SealError, TableSchema};
-
-let spec = TableSchema {
-    id: "demo".into(),
-    version: "1".into(),
-    description: None,
-    order_significant: true,
-    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
-};
-let mut v2 = spec.clone();
-v2.version = "2".into();
-v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Optional."));
-
-let dir = std::env::temp_dir().join(format!(
-    "schema-seal-readme-keyless-{}",
-    std::process::id()
-));
-let _ = std::fs::remove_dir_all(&dir);
-dump_specs_to_dir(&[spec.clone(), v2.clone()], &dir).expect("dump");
-
-// Startup check: compiled spec vs committed lockfile JSON.
-let lock_text = std::fs::read_to_string(lockfile_path(&dir, &spec))?;
-spec.verify_lockfile_json(&lock_text)?;
-assert!(matches!(
-    v2.verify_lockfile_json(&lock_text),
-    Err(SealError::LockfileDrift { .. })
-));
-assert!(matches!(
-    spec.verify_lockfile_json("{not json"),
-    Err(SealError::InvalidSchema(_))
-));
-
-// Per-run gates: bytes match, chain steps stay backward-compatible, and
-// lockfiles are committed. The committed check takes a repo root and the
-// lockfile subdir (for example `Path::new(".")` and `"schemas"`); here
-// the temp dir is not a git worktree, so it skips cleanly by design.
-assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir);
-assert_chain_compatible(&dir);
-assert_specs_committed(&[spec.clone()], &dir, ".");
-
-let _ = std::fs::remove_dir_all(&dir);
-# Ok(())
-# }
-```
-
-Signed lockfiles work the same way in tests: `mint_lock` cuts or
-re-cuts a sealed file, and `check_lock` verifies it against the
-code-derived spec on normal runs:
-
-```rust
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-use schema_seal::testing::{check_lock, mint_lock};
-use schema_seal::{ColumnSpec, LogicalType, SigningKey, TableSchema};
-
-let sk = SigningKey::from_bytes(&[7u8; 32]);
-let spec = TableSchema {
-    id: "demo".into(),
-    version: "1".into(),
-    description: None,
-    order_significant: true,
-    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
-};
-let dir = std::env::temp_dir().join(format!(
-    "schema-seal-readme-checklock-{}",
-    std::process::id()
-));
-let path = dir.join("demo.v1.sealed.json");
-
-let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
-minted.verify(&sk.verifying_key())?;
-check_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
-
-// Re-cut in place after a compatible spec bump: `mint_lock` seals the
-// next version over the existing file.
-let mut v2 = spec.clone();
-v2.version = "2".into();
-v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
-let reminted = mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
-reminted.verify(&sk.verifying_key())?;
-check_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
-
-let mut drifted = spec.clone();
-drifted.columns.clear();
-assert!(check_lock(&path, &drifted, &sk, "2026-01-01T00:00:00Z").is_err());
-
-let _ = std::fs::remove_dir_all(&dir);
-# Ok(())
-# }
-```
-
-## Runtime JSON validation
+### JSON and Rust structs
 
 The unified `Validator` checks a `serde_json::Value` against the
 code-derived spec: non-nullable columns must be present and non-null,
@@ -616,129 +751,7 @@ schema_seal::testing::assert_struct_conforms(&spec, &row);
 # }
 ```
 
-## Evolution: `diff` and `require_backward_compatible`
-
-Compatibility is the `BACKWARD_TRANSITIVE` rule: a new reader must read
-every older row. `diff` returns `NoChange`, `Minor`, or `Major`;
-`require_backward_compatible` turns that into a gate. Representative
-verdicts are asserted in code below, including the sharp edges
-(backward-only relaxation, widening as `Major`, rename as
-remove-plus-add); the exhaustive case matrix lives in the test suite:
-
-```rust
-# fn main() {
-// BACKWARD_TRANSITIVE: a new reader must read every older row.
-use schema_seal::{
-    diff, require_backward_compatible, ColumnSpec, Compatibility, LogicalType,
-    TableSchema,
-};
-
-fn bumped(spec: &TableSchema) -> TableSchema {
-    let mut next = spec.clone();
-    next.version = "2".into();
-    next
-}
-
-let v1 = TableSchema {
-    id: "demo".into(),
-    version: "1".into(),
-    description: None,
-    order_significant: true,
-    columns: vec![
-        ColumnSpec::new("ticker", LogicalType::Utf8, false, "Ticker."),
-        ColumnSpec::new("shares", LogicalType::Int32, true, "Shares."),
-    ],
-};
-
-// NoChange: identical contract, ignoring the version number.
-assert_eq!(diff(&v1, &bumped(&v1)), Compatibility::NoChange);
-
-// Minor: appended nullable column at the end (ordered spec).
-let mut minor = bumped(&v1);
-minor
-    .columns
-    .push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
-assert_eq!(diff(&v1, &minor), Compatibility::Minor);
-require_backward_compatible(&v1, &minor).expect("minor passes");
-assert!(Compatibility::Minor.is_backward_compatible());
-assert!(!Compatibility::Minor.is_breaking());
-
-// Minor: top-level nullable relaxation `false -> true` is
-// backward-only (new readers accept old rows; old readers may not
-// accept new rows).
-let mut relaxed = bumped(&v1);
-relaxed.columns[0].nullable = true;
-assert_eq!(diff(&v1, &relaxed), Compatibility::Minor);
-
-// Major (representative cases): removal, rename, and type change -
-// even lossless widening.
-let mut removed = bumped(&v1);
-removed.columns.pop();
-assert!(matches!(diff(&v1, &removed), Compatibility::Major { .. }));
-
-let mut renamed = bumped(&v1);
-renamed.columns[0].name = "symbol".into();
-match diff(&v1, &renamed) {
-    Compatibility::Major { breaking } => {
-        assert!(breaking.iter().any(|m| m.contains("removed column `ticker`")));
-        assert!(breaking.iter().any(|m| m.contains("added column `symbol`")));
-    }
-    other => panic!("rename must be Major, got {other:?}"),
-}
-
-let mut widened = bumped(&v1);
-widened.columns[1].logical_type = LogicalType::Int64;
-match diff(&v1, &widened) {
-    Compatibility::Major { breaking } => {
-        assert!(breaking.iter().any(|m| m.contains("type changed")));
-    }
-    other => panic!("widening must be Major, got {other:?}"),
-}
-
-// Major: a difference inside a nested table (rename here).
-let nested_v1 = TableSchema {
-    id: "demo".into(),
-    version: "1".into(),
-    description: None,
-    order_significant: true,
-    columns: vec![ColumnSpec::new(
-        "address",
-        LogicalType::Table {
-            fields: vec![
-                ColumnSpec::new("street", LogicalType::Utf8, false, "Street."),
-                ColumnSpec::new("zip", LogicalType::Utf8, true, "ZIP."),
-            ],
-        },
-        true,
-        "Address.",
-    )],
-};
-let mut nested_renamed = bumped(&nested_v1);
-if let LogicalType::Table { fields } = &mut nested_renamed.columns[0].logical_type {
-    fields[0].name = "road".into();
-}
-assert!(matches!(
-    diff(&nested_v1, &nested_renamed),
-    Compatibility::Major { .. }
-));
-
-// The gate rejects a Major case with its breaking reasons.
-let reasons = require_backward_compatible(&v1, &removed).unwrap_err();
-assert!(!reasons.is_empty());
-assert!(Compatibility::Major { breaking: reasons }.is_breaking());
-# }
-```
-
-How to version a dataset, using the verdicts shown above: `NoChange`
-means seal nothing (re-seal only for key rotation, via `seal_next` at a
-bumped version in the sealing example); `Minor` means bump `version`
-and cut the next seal with `seal_next`; `Major` means do not bump -
-start a new `id` with `seal` instead of bumping it in place.
-Upgrade consumers before producers: new readers read old rows, but old
-readers may not read new rows (the nullable-relaxation case), so a
-`Minor` step can still need reader-side adaptation.
-
-## Arrow validation (`arrow` feature)
+### Arrow schemas (`arrow` feature)
 
 With `--features arrow`, the spec derives an Arrow schema and any
 assembled schema can be validated against the spec. `to_arrow_schema`
@@ -899,7 +912,7 @@ Validator::strict(&unordered_spec)?.validate(&permuted_schema)?;
 # }
 ```
 
-## Arrow batch validation (`arrow-array` feature)
+### Arrow batches (`arrow-array` feature)
 
 With `--features arrow-array`, `Validator::build_record_batch`
 assembles named arrays into a `RecordBatch` only after validating both
@@ -1001,7 +1014,7 @@ unordered_validator.validate(&batch)?;
 # }
 ```
 
-## Parquet round trip (`arrow-array` feature)
+### Parquet round trip (`arrow-array` feature)
 
 Write a validated batch with `ArrowWriter`, read it back, and validate
 the read schema and rows before trusting them. The stamp travels in
@@ -1206,7 +1219,7 @@ schema-seal diff --old v1.json --new v2.json
 schema-seal fingerprint --schema v2.json
 ```
 
-## Examples
+## Additional Examples
 
 Full runnable programs, each duplicating one section above at program
 scale:

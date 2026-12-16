@@ -1,0 +1,11 @@
+{
+  "targets": [
+    {
+      "name": "security",
+      "out": "SECURITY.md",
+      "values": ".oxdock/template/security/values.json",
+      "template": ".oxdock/template/security/SECURITY.md.tmpl",
+      "fragments": {}
+    }
+  ]
+}

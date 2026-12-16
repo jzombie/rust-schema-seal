@@ -1,21 +1,32 @@
 [package]
 name = "schema-seal"
-version = "0.3.0"
-authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
-edition = "2021"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
 rust-version = "1.88"
 description = "Versioned data schemas with compatibility diffing, JSON validation, and optional signing."
 documentation = "https://docs.rs/schema-seal"
-repository = "https://github.com/jzombie/rust-schema-seal"
-license = "MIT OR Apache-2.0"
+repository.workspace = true
+license.workspace = true
 readme = "README.md"
-exclude = [".github/", "AGENTS.md"]
+exclude = [".cargo/", ".github/", ".oxdock/", "AGENTS.md", "render.json", "xtask/"]
 keywords = ["schema", "versioning", "ed25519", "lockfile", "compatibility"]
 categories = ["cryptography", "data-structures", "development-tools"]
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0"
+authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jzombie/rust-schema-seal"
 
 [[bin]]
 name = "schema-seal"

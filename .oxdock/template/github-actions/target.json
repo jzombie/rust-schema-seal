@@ -1,0 +1,11 @@
+{
+  "targets": [
+    {
+      "name": "svg-freshness",
+      "out": ".github/workflows/svg-freshness.yml",
+      "values": ".oxdock/template/github-actions/values.json",
+      "template": ".oxdock/template/github-actions/svg-freshness.yml.tmpl",
+      "fragments": {}
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "targets": [
+    {
+      "name": "spec",
+      "out": "SPEC.md",
+      "values": ".oxdock/template/spec/values.json",
+      "template": ".oxdock/template/spec/SPEC.md.tmpl",
+      "fragments": {}
+    }
+  ]
+}

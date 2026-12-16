@@ -1,0 +1,14 @@
+{
+  "global_values": [
+    ".oxdock/template/_global/values.json",
+    ".oxdock/template/_global/render-pin.json"
+  ],
+  "scopes": [
+    ".oxdock"
+  ],
+  "generated": [],
+  "hooks": {
+    "pre": [],
+    "post": []
+  }
+}

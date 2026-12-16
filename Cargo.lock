@@ -1408,6 +1408,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xtask"
+version = "0.3.0"
+
+[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"

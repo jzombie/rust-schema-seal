@@ -192,7 +192,9 @@ fn assert_markdown_invariants(md: &str, schema: &schema_seal::TableSchema) {
         .rfind("| Path | Type | Nullability | Description |")
         .expect("table header")..];
     assert!(
-        table.starts_with("| Path | Type | Nullability | Description |\n| --- | --- | --- |\n"),
+        table.starts_with(
+            "| Path | Type | Nullability | Description |\n| --- | --- | --- | --- |\n"
+        ),
         "header intact, got:\n{md}"
     );
     assert!(md.ends_with('\n'), "trailing newline, got:\n{md}");
@@ -474,7 +476,7 @@ fn empty_and_over_depth_inputs_terminate() {
     };
     assert_eq!(
         schema_to_markdown(&empty),
-        "| Path | Type | Nullability | Description |\n| --- | --- | --- |\n"
+        "| Path | Type | Nullability | Description |\n| --- | --- | --- | --- |\n"
     );
     assert_svg_invariants(&schema_to_svg(&empty), &empty);
 

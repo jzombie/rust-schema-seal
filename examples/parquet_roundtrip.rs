@@ -109,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("wrote {} ({} rows)", out.display(), batch.num_rows());
 
     // 5. Read back, enforcing the lock: the file schema must match the sealed
-    //    spec before any row is trusted - drift fails the run. This file was
+    //    spec before any row is trusted; drift fails the run. This file was
     //    written from the unstamped schema, and Parquet readers drop
     //    top-level Arrow metadata on read-back anyway, so the stamp policy
     //    is Ignore here; with a stamped footer, validate a `Stamped`

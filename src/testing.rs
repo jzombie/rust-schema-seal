@@ -272,7 +272,7 @@ pub fn assert_chain_compatible(dir: &Path) {
 /// Assert a serializable sample conforms closed-world to `spec`: serialize
 /// to [`serde_json::Value`] and require strict validation via
 /// [`validate_struct`](crate::validate::Validator::validate_struct).
-/// One call per struct-drift test - the strict recursion lives upstream,
+/// One call per struct-drift test; the strict recursion lives upstream,
 /// downstream repos never copy-paste [`LogicalType`](crate::LogicalType) traversal.
 pub fn assert_struct_conforms<T: serde::Serialize>(spec: &TableSchema, sample: &T) {
     let validator = crate::validate::Validator::strict(spec)
@@ -289,7 +289,7 @@ pub fn assert_struct_conforms<T: serde::Serialize>(spec: &TableSchema, sample: &
 ///
 /// Absent git (missing binary, or no worktree as in tarball / `cargo
 /// package` / `.git`-less container builds): skip cleanly instead of
-/// failing - there is no commit to bind to.
+/// failing: there is no commit to bind to.
 pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &str) {
     assert!(
         repo_dir.is_dir(),
@@ -303,7 +303,7 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
     if !repo_dir.join(".git").exists() {
         if repo_dir.join(".cargo_vcs_info.json").is_file() {
             eprintln!(
-                "schema-seal: packaged tree under {} - commit binding skipped",
+                "schema-seal: packaged tree under {} (commit binding skipped)",
                 repo_dir.display()
             );
             return;
@@ -318,7 +318,7 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
         {
             if ignore_out.status.success() {
                 eprintln!(
-                    "schema-seal: gitignored tree under {} - commit binding skipped",
+                    "schema-seal: gitignored tree under {} (commit binding skipped)",
                     repo_dir.display()
                 );
                 return;
@@ -331,14 +331,14 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
         .output();
     match worktree {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("schema-seal: git binary not found - commit binding skipped");
+            eprintln!("schema-seal: git binary not found (commit binding skipped)");
             return;
         }
         Err(e) => panic!("schema-seal: git rev-parse failed to run: {e}"),
         Ok(out) if out.status.success() => {
             if String::from_utf8_lossy(&out.stdout).trim() != "true" {
                 eprintln!(
-                    "schema-seal: no git worktree under {} - commit binding skipped",
+                    "schema-seal: no git worktree under {} (commit binding skipped)",
                     repo_dir.display()
                 );
                 return;
@@ -348,7 +348,7 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.to_ascii_lowercase().contains("not a git repository") {
                 eprintln!(
-                    "schema-seal: no git worktree under {} - commit binding skipped",
+                    "schema-seal: no git worktree under {} (commit binding skipped)",
                     repo_dir.display()
                 );
                 return;
@@ -828,7 +828,7 @@ mod keyless_tests {
 
     #[test]
     fn specs_committed_skips_without_git_worktree() {
-        // Tarball / container builds: no `.git`, no commit to bind - must
+        // Tarball / container builds: no `.git`, no commit to bind; must
         // skip, never fail. `assert_specs_committed` returns normally.
         let dir = tmpdir("nogit");
         let specs = vec![spec("s", "1", false)];

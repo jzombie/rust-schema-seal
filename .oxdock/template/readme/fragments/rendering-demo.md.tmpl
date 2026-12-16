@@ -1,0 +1,9 @@
+Demo.
+
+| Path | Type | Nullability | Description |
+| --- | --- | --- | --- |
+| `ticker` | `utf8` | required | Ticker. |
+| `shares` | `int64` | nullable | Shares. |
+| `address` | `table(street: utf8, zip: utf8)` | nullable | Address. |
+| `address`.`street` | `utf8` | nullable | Street. |
+| `address`.`zip` | `utf8` | nullable | ZIP. |

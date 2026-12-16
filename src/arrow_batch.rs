@@ -11,7 +11,7 @@
 //! `(column, array)` pairs _before_ assembly, so a positional swap of
 //! same-type columns fails instead of shipping. The validator's cached
 //! fingerprint, stamp policy, mode (strict for building), and
-//! custom-type mapper apply throughout - no separate
+//! custom-type mapper apply throughout, so no separate
 //! `*_with_fingerprint` parameters.
 
 use std::sync::Arc;
@@ -31,7 +31,7 @@ fn validation_failure(path: impl Into<String>, message: impl Into<String>) -> Va
 }
 
 /// Per-array contract: exact `DataType` for the column's logical type
-/// (under `mapper`), and no nulls where the spec forbids them - checked
+/// (under `mapper`), and no nulls where the spec forbids them, checked
 /// recursively, mirroring JSON validation: a null inside a struct row
 /// that is itself null is ignored, a null in a non-nullable nested
 /// `Table` field of a valid struct fails, and a null element inside a
@@ -173,8 +173,8 @@ fn validate_batch_with<'a, M: CustomTypeMapper>(
         validator.mapper(),
     )?;
     // Schema validation passed, so every present spec column resolves
-    // (positionally, or by name when unordered / open). Null checks -
-    // top-level and recursive - run over the values actually present.
+    // (positionally, or by name when unordered / open). Top-level and
+    // recursive null checks run over the values actually present.
     for column in validator.spec().columns.iter() {
         if let Ok(idx) = schema.index_of(&column.name) {
             check_column_values(column, batch.column(idx), None, 0, &column.name)?;
@@ -211,7 +211,7 @@ impl<'a, M: CustomTypeMapper> Validator<'a, M> {
     /// Assemble a [`RecordBatch`] from named `(column, array)` pairs,
     /// enforcing `spec` before assembly: `arrow_schema` is validated
     /// closed-world (strict column set/order, this validator's stamp
-    /// policy, and its custom mapper - the cached fingerprint makes the
+    /// policy, and its custom mapper (the cached fingerprint makes the
     /// stamp check exact), then each named array is type- and
     /// null-checked recursively. `arrow_schema` should be the sealed
     /// schema from [`crate::to_sealed_arrow_schema`] (with the same

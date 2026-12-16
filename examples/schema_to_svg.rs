@@ -112,23 +112,17 @@ pub fn filings_spec() -> TableSchema {
     }
 }
 
-/// The `holdings` shape from `demo_spec()` in `examples/parquet_roundtrip.rs`
-/// (also the `Parquet read/write` section of `README.md`).
-pub fn parquet_holdings_spec() -> TableSchema {
+/// The demo schema from the `Schema rendering` section of `README.md` (also
+/// `demo_spec()` in `examples/rendering_demo_markdown.rs`).
+pub fn rendering_demo_spec() -> TableSchema {
     TableSchema {
-        id: "holdings".into(),
+        id: "demo".into(),
         version: "1".into(),
-        description: Some("Holdings with an embedded address table (Parquet demo).".into()),
+        description: Some("Demo.".into()),
         order_significant: true,
         columns: vec![
-            ColumnSpec::new(
-                "ticker_symbol",
-                LogicalType::Utf8,
-                false,
-                "Directory ticker.",
-            ),
-            ColumnSpec::new("cik", LogicalType::Utf8, true, "Zero-padded CIK."),
-            ColumnSpec::new("shares", LogicalType::Int64, true, "Share count."),
+            ColumnSpec::new("ticker", LogicalType::Utf8, false, "Ticker."),
+            ColumnSpec::new("shares", LogicalType::Int64, true, "Shares."),
             ColumnSpec::new(
                 "address",
                 LogicalType::Table {
@@ -138,7 +132,7 @@ pub fn parquet_holdings_spec() -> TableSchema {
                     ],
                 },
                 true,
-                "Mailing address.",
+                "Address.",
             ),
         ],
     }
@@ -151,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("tenk-raw.svg", tenk_raw_spec()),
         ("holdings-custom.svg", holdings_custom_spec()),
         ("nested-tables.svg", filings_spec()),
-        ("holdings-parquet.svg", parquet_holdings_spec()),
+        ("rendering-demo.svg", rendering_demo_spec()),
     ];
     for (name, spec) in diagrams {
         let path = dir.join(name);

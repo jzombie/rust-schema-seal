@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.fingerprint` top-level stamp; `to_arrow_schema` unchanged),
   `TableSchema::seal_metadata`, and the `META_SCHEMA_SEAL_*` /
   `FIELD_METADATA_DESCRIPTION` key constants.
-- Unified validation: `Validator` (compiled once per spec - validates
+- Unified validation: `Validator` (compiled once per spec: validates
   the spec and caches the fingerprint; `Validator::strict` / `::open`
   plus `.with_stamp(StampPolicy)` and `.with_custom_mapper(..)`) and the
   `Validate<T>` trait for JSON values, Arrow schemas, record batches,

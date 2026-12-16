@@ -28,13 +28,13 @@
 //! struct-conformance tests use [`Validator::strict`]
 //! ([`ValidationMode::Strict`], undeclared keys fail, so adding a struct
 //! field without updating the [`TableSchema`] fails immediately). Both
-//! modes share one single-pass walker - strict adds an `O(1)` matched-key
+//! modes share one single-pass walker; strict adds an `O(1)` matched-key
 //! count per object, with the linear extra-key search running only on the
 //! cold error path.
 //!
 //! The same [`Validator`] validates every format through the [`Validate`]
-//! trait - JSON values here, Arrow schemas/batches under the `arrow` /
-//! `arrow-array` features - with the mode, stamp policy
+//! trait (JSON values here, Arrow schemas/batches under the `arrow` /
+//! `arrow-array` features), with the mode, stamp policy
 //! ([`StampPolicy`]), and custom-type mapper carried as data instead of
 //! function-name suffixes. JSON validation above is structural wire
 //! checking (decimals, temporals, and binaries travel as strings/numbers
@@ -78,9 +78,9 @@ impl std::error::Error for ValidationFailure {}
 
 /// Directional validation mode: the read/write split every consumer needs.
 ///
-/// * [`ValidationMode::Open`] - readers ignore unknown keys, so old
+/// * [`ValidationMode::Open`]: readers ignore unknown keys, so old
 ///   binaries keep parsing newer artifacts and unmigrated logs.
-/// * [`ValidationMode::Strict`] - writers and struct-conformance tests
+/// * [`ValidationMode::Strict`]: writers and struct-conformance tests
 ///   reject undeclared keys, so adding a struct field without updating
 ///   the [`TableSchema`] fails immediately.
 ///
@@ -129,7 +129,7 @@ pub trait Validate<T: ?Sized> {
 /// Compiled, reusable contract validator for one [`TableSchema`].
 ///
 /// Construction validates the spec once (clean id/version/column names,
-/// per-level uniqueness, custom names, decimal bounds, nesting depth -
+/// per-level uniqueness, custom names, decimal bounds, nesting depth,
 /// the same checks `SealedFile::seal` applies) and caches
 /// `fingerprint_hex`, so per-call validation pays no SHA-256 and there
 /// is no caller-supplied fingerprint string to keep in sync. Build one

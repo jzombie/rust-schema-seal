@@ -4,18 +4,23 @@
 //!
 //! 1. `assets/*.svg` via the `schema_to_svg` example (the specs live
 //!    there; the committed SVGs are its output).
-//! 2. `.oxdock/template/_global/values.json` - the version trio
+//! 2. `.oxdock/template/readme/fragments/rendering-demo.md.tmpl`:
+//!    the pre-rendered Markdown table for the README Schema rendering
+//!    section, captured from the `rendering_demo_markdown`
+//!    example's stdout and embedded in the template as a local
+//!    fragment (`$files.local.rendering-demo`).
+//! 3. `.oxdock/template/_global/values.json`: the version trio
 //!    (`version`, `version_req`, `version_series`) derived from the
 //!    workspace package version this crate inherits, so a version
 //!    bump in `[workspace.package]` is the only edit needed.
-//! 3. `README.md`, `SPEC.md`, `SECURITY.md`, `AGENTS.md`, and the
+//! 4. `README.md`, `SPEC.md`, `SECURITY.md`, `AGENTS.md`, and the
 //!    CI workflow
 //!    `.github/workflows/svg-freshness.yml` via the precompiled
 //!    `oxdock-render` binary. It is deliberately not a crate
 //!    dependency: xtask looks it up on `PATH` (override with
 //!    `OXDOCK_RENDER=/path/to/oxdock-render`), so the workspace lock
-//!    stays free of the renderer tree. The pinned release - tag,
-//!    setup-action commit SHA, and extracted-binary SHA-256 - is a
+//!    stays free of the renderer tree. The pinned release (tag,
+//!    setup-action commit SHA, and extracted-binary SHA-256) is a
 //!    set of ordinary oxdock-render global values in
 //!    `.oxdock/template/_global/render-pin.json` (merged via
 //!    `render.json`): the rendered CI workflow pins the upstream
@@ -82,6 +87,33 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(&values_path, values)
         .map_err(|e| format!("write {}: {e}", values_path.display()))?;
     eprintln!("xtask: wrote {}", values_path.display());
+
+    // Pre-rendered Markdown for the README Schema rendering section:
+    // capture the demo example's stdout verbatim into the readme
+    // target's local fragment file, embedded in the template as
+    // `$files.local.rendering-demo`.
+    let md_output = Command::new(&cargo)
+        .args(["run", "--quiet", "--example", "rendering_demo_markdown"])
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("run rendering_demo_markdown example: {e}"))?;
+    if !md_output.status.success() {
+        return Err(format!(
+            "rendering_demo_markdown example failed: {}",
+            String::from_utf8_lossy(&md_output.stderr).trim()
+        )
+        .into());
+    }
+    let rendered_markdown = String::from_utf8(md_output.stdout)
+        .map_err(|e| format!("rendering_demo_markdown stdout is not UTF-8: {e}"))?;
+    let rendered_markdown = rendered_markdown.trim_end_matches('\n');
+    let fragment_path = root.join(".oxdock/template/readme/fragments/rendering-demo.md.tmpl");
+    if let Some(parent) = fragment_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&fragment_path, format!("{rendered_markdown}\n"))
+        .map_err(|e| format!("write {}: {e}", fragment_path.display()))?;
+    eprintln!("xtask: wrote {}", fragment_path.display());
 
     eprintln!(
         "xtask: rendering README.md, SPEC.md, SECURITY.md, AGENTS.md, workflows/svg-freshness.yml (oxdock-render)"

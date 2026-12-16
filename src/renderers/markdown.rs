@@ -61,7 +61,7 @@ pub fn schema_to_markdown(schema: &TableSchema) -> String {
         out.push_str(&sanitize_prose(desc));
         out.push_str("\n\n");
     }
-    out.push_str("| Path | Type | Nullability | Description |\n| --- | --- | --- |\n");
+    out.push_str("| Path | Type | Nullability | Description |\n| --- | --- | --- | --- |\n");
     let mut path: Vec<&str> = Vec::new();
     render_cols(&schema.columns, &mut path, 0, &mut out);
     out
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(
             schema_to_markdown(&schema),
             "| Path | Type | Nullability | Description |\n\
-             | --- | --- | --- |\n\
+             | --- | --- | --- | --- |\n\
              | `a` | `utf8` | required | A. |\n\
              | `t` | `table(b: int64)` | nullable | T. |\n\
              | `t`.`b` | `int64` | nullable | B. |\n"

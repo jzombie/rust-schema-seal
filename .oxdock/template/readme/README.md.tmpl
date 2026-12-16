@@ -98,7 +98,7 @@ assert_eq!(spec.fingerprint_hex().len(), 64);
 ```
 
 Standalone versions of the custom-scalar and nested-table kinds, each
-rendered with `schema_to_svg` - the diagram for each spec sits right
+rendered with `schema_to_svg`; the diagram for each spec sits right
 below its example:
 
 ```rust
@@ -223,7 +223,7 @@ let mut relaxed = bumped(&v1);
 relaxed.columns[0].nullable = true;
 assert_eq!(diff(&v1, &relaxed), Compatibility::Minor);
 
-// Major (representative cases): removal, rename, and type change -
+// Major (representative cases): removal, rename, and type change,
 // even lossless widening.
 let mut removed = bumped(&v1);
 removed.columns.pop();
@@ -285,7 +285,7 @@ assert!(Compatibility::Major { breaking: reasons }.is_breaking());
 How to version a dataset, using the verdicts shown above: `NoChange`
 means seal nothing (re-seal only for key rotation, via `seal_next` at a
 bumped version in the sealing example); `Minor` means bump `version`
-and cut the next seal with `seal_next`; `Major` means do not bump -
+and cut the next seal with `seal_next`; `Major` means do not bump;
 start a new `id` with `seal` instead of bumping it in place.
 Upgrade consumers before producers: new readers read old rows, but old
 readers may not read new rows (the nullable-relaxation case), so a
@@ -524,7 +524,7 @@ let _ = std::fs::remove_dir_all(&dir);
 `TrustStore::load` reads a `trusted_keys/` directory (`keys.json` plus
 one `<key_id>.pub.hex` per key) and cross-checks filename, manifest,
 and derived key id. Verification then enforces anchor, scope, and
-key status in code - a revoked anchor is rejected below:
+key status in code; a revoked anchor is rejected below:
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -650,7 +650,7 @@ checked. Compile once with `Validator::strict` (writers: unknown keys
 fail) or `Validator::open` (readers: unknown keys and missing nullable
 fields tolerated); construction validates the spec and caches its
 fingerprint, so per-row validation pays no SHA-256. JSON validation is
-structural wire checking - decimals, temporals, and binaries travel as
+structural wire checking: decimals, temporals, and binaries travel as
 strings/numbers and are not format-checked:
 
 ```rust
@@ -760,7 +760,7 @@ the seal into schema metadata and attaches column descriptions as field
 metadata. `Validator` enforces the same contract for Arrow schemas
 through `Validate`: names, types (under the validator's custom
 mapper), nullability, order (when `order_significant`), and the seal
-stamp per its `StampPolicy` - an unsealed schema is rejected below,
+stamp per its `StampPolicy`; an unsealed schema is rejected below,
 while open mode tolerates extra columns from a newer writer:
 
 ```rust
@@ -979,7 +979,7 @@ let err = validator
 assert!(err.to_string().contains("column 0 expected `ticker`, got `cik`"), "{err}");
 
 // Unordered spec with a permuted (valid) Arrow schema: values bind to
-// the field at each position, by name - ticker/cik are not transposed.
+// the field at each position, by name: ticker/cik are not transposed.
 let unordered = make_spec(false);
 let unordered_sealed = Arc::new(to_sealed_arrow_schema(&unordered)?);
 let mut fields: Vec<_> = unordered_sealed
@@ -1019,7 +1019,7 @@ unordered_validator.validate(&batch)?;
 Write a validated batch with `ArrowWriter`, read it back, and validate
 the read schema and rows before trusting them. The stamp travels in
 Parquet footer key-value metadata (from `spec.seal_metadata()`),
-because the reader drops top-level Arrow schema metadata - so
+because the reader drops top-level Arrow schema metadata, so
 read-back validation pairs the target with the footer via `Stamped`.
 With schema-seal's `parquet` feature, `seal_writer_properties(&spec)`
 builds the writer properties and the footer metadata implements
@@ -1036,7 +1036,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use schema_seal::arrow_schema::{DataType, Field, Fields};
 use schema_seal::{
-    schema_to_svg, to_sealed_arrow_schema, ColumnSpec, LogicalType, Stamped,
+    to_sealed_arrow_schema, ColumnSpec, LogicalType, Stamped,
     TableSchema, Validate, Validator,
 };
 use std::sync::Arc;
@@ -1156,53 +1156,109 @@ let tickers = read[0]
 assert_eq!(tickers.value(0), "AAPL");
 assert_eq!(tickers.value(1), "MSFT");
 
-// The same spec rendered as a diagram (shown below the block).
-let svg = schema_to_svg(&spec);
-assert!(svg.starts_with("<svg"));
-assert!(svg.contains("shares"), "{svg}");
-
 let _ = std::fs::remove_file(&path);
 # Ok(())
 # }
 ```
-![holdings schema: flat columns plus an embedded address table, Parquet demo shape](assets/holdings-parquet.svg)
 
-## Rendering
+## Schema rendering
 
-Docs-only output (never fingerprinted) through the free functions or
-the `Render` trait registry shown here:
+Docs-only output (never fingerprinted or sealed): each renderer is
+a free function and a `Render` trait object in the `RENDERERS`
+registry. One demo spec runs through both renderers below.
+
+### SVG rendering
+
+`schema_to_svg` (or `Svg`) draws the spec as a diagram: nested
+tables become embedded sub-diagrams:
 
 ```rust
 # fn main() {
-use schema_seal::renderers::{Markdown, Render, Svg, RENDERERS};
-use schema_seal::{schema_to_markdown, schema_to_svg, ColumnSpec, LogicalType, TableSchema};
+use schema_seal::renderers::{Render, Svg};
+use schema_seal::{schema_to_svg, ColumnSpec, LogicalType, TableSchema};
 
 let spec = TableSchema {
     id: "demo".into(),
     version: "1".into(),
     description: Some("Demo.".into()),
     order_significant: true,
-    columns: vec![ColumnSpec::new("ticker", LogicalType::Utf8, false, "Ticker.")],
+    columns: vec![
+        ColumnSpec::new("ticker", LogicalType::Utf8, false, "Ticker."),
+        ColumnSpec::new("shares", LogicalType::Int64, true, "Shares."),
+        ColumnSpec::new(
+            "address",
+            LogicalType::Table {
+                fields: vec![
+                    ColumnSpec::new("street", LogicalType::Utf8, true, "Street."),
+                    ColumnSpec::new("zip", LogicalType::Utf8, true, "ZIP."),
+                ],
+            },
+            true,
+            "Address.",
+        ),
+    ],
+};
+
+let svg = schema_to_svg(&spec);
+assert!(svg.starts_with("<svg"), "{svg}");
+assert!(svg.contains("ticker"), "{svg}");
+assert_eq!(Svg.render(&spec), svg);
+assert_eq!(Svg.name(), "svg");
+assert_eq!(Svg.extension(), "svg");
+# }
+```
+![demo schema: ticker and shares columns plus an embedded address table](assets/rendering-demo.svg)
+
+### Markdown rendering
+
+`schema_to_markdown` (or `Markdown`) flattens the spec to a
+Markdown table with one row per node (nested columns get dot-paths):
+
+```rust
+# fn main() {
+use schema_seal::renderers::{Markdown, Render, RENDERERS};
+use schema_seal::{schema_to_markdown, ColumnSpec, LogicalType, TableSchema};
+
+let spec = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: Some("Demo.".into()),
+    order_significant: true,
+    columns: vec![
+        ColumnSpec::new("ticker", LogicalType::Utf8, false, "Ticker."),
+        ColumnSpec::new("shares", LogicalType::Int64, true, "Shares."),
+        ColumnSpec::new(
+            "address",
+            LogicalType::Table {
+                fields: vec![
+                    ColumnSpec::new("street", LogicalType::Utf8, true, "Street."),
+                    ColumnSpec::new("zip", LogicalType::Utf8, true, "ZIP."),
+                ],
+            },
+            true,
+            "Address.",
+        ),
+    ],
 };
 
 let markdown = schema_to_markdown(&spec);
 assert!(markdown.contains("| Path | Type"), "{markdown}");
 assert!(markdown.contains("ticker"), "{markdown}");
-let svg = schema_to_svg(&spec);
-assert!(svg.starts_with("<svg"), "{svg}");
-
 assert_eq!(Markdown.render(&spec), markdown);
-assert_eq!(Svg.render(&spec), svg);
 assert_eq!(Markdown.name(), "markdown");
 assert_eq!(Markdown.extension(), "md");
-assert_eq!(Svg.name(), "svg");
-assert_eq!(Svg.extension(), "svg");
 assert_eq!(RENDERERS.len(), 2);
 for renderer in RENDERERS {
     assert!(!renderer.render(&spec).is_empty());
 }
 # }
 ```
+
+The same spec pre-rendered by `cargo xtask` and rendered live
+below (regenerated from `examples/rendering_demo_markdown.rs` on
+every render, never hand-edited):
+
+{{ $files.local.rendering-demo }}
 
 ## CLI
 

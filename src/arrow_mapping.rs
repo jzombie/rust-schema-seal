@@ -134,7 +134,7 @@ impl<T: MetadataMap + ?Sized> MetadataMap for &T {
 /// A validation target paired with an external metadata source for stamp
 /// lookup. When validating `Stamped<ArrowSchema, M>` or
 /// `Stamped<RecordBatch, M>`, each `schema_seal.*` key is looked up in
-/// `metadata` first and in the target's own schema metadata second -
+/// `metadata` first and in the target's own schema metadata second,
 /// the fallback that makes Parquet read-back work, where the reader
 /// drops top-level Arrow metadata but the footer still carries the
 /// stamp (see `TableSchema::seal_metadata`).

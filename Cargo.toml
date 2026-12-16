@@ -1,21 +1,32 @@
 [package]
 name = "schema-seal"
-version = "0.2.1"
-authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
-edition = "2021"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
 rust-version = "1.88"
 description = "Versioned data schemas with compatibility diffing, JSON validation, and optional signing."
 documentation = "https://docs.rs/schema-seal"
-repository = "https://github.com/jzombie/rust-schema-seal"
-license = "MIT OR Apache-2.0"
+repository.workspace = true
+license.workspace = true
 readme = "README.md"
-exclude = [".github/", "AGENTS.md"]
+exclude = [".cargo/", ".github/", ".oxdock/", "AGENTS.md", "render.json", "xtask/"]
 keywords = ["schema", "versioning", "ed25519", "lockfile", "compatibility"]
 categories = ["cryptography", "data-structures", "development-tools"]
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0"
+authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jzombie/rust-schema-seal"
 
 [[bin]]
 name = "schema-seal"
@@ -28,17 +39,27 @@ default = []
 # Default-off so the core stays `arrow-rs`-free and lockfiles stay stable
 # across `arrow-rs` upgrades. Enable with `--features arrow`.
 arrow = ["dep:arrow-schema"]
+# `RecordBatch` validation/construction (`src/arrow_batch.rs`); implies
+# `arrow`. Separate opt-in because `arrow-array` is much heavier than
+# `arrow-schema` alone: schema-only Arrow consumers stay on `arrow`.
+arrow-array = ["arrow", "dep:arrow-array"]
+# Parquet footer glue (`MetadataMap` for `FileMetaData` plus stamp writer
+# properties); implies `arrow-array`. Opt-in so schema-only consumers
+# never pull the parquet writer/reader stack.
+parquet = ["arrow-array", "dep:parquet"]
 # Standalone `schema-seal` CLI (`keygen`, `seal`, `verify`, ...). The library
 # itself never needs an RNG or an arg parser; only the binary does
 # (`keygen` needs randomness, every subcommand needs `clap`).
 cli = ["dep:rand", "dep:clap"]
 
 [dependencies]
+arrow-array = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }
 base64 = "0.23"
 clap = { version = "4", features = ["derive"], optional = true }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 hex = "0.4"
+parquet = { version = "60", optional = true }
 rand = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

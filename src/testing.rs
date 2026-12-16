@@ -270,15 +270,15 @@ pub fn assert_chain_compatible(dir: &Path) {
 }
 
 /// Assert a serializable sample conforms closed-world to `spec`: serialize
-/// to [`serde_json::Value`] and require
-/// [`validate_json_against_schema_strict`](crate::validate::validate_json_against_schema_strict).
-/// One call per struct-drift test - the strict recursion lives upstream,
+/// to [`serde_json::Value`] and require strict validation via
+/// [`validate_struct`](crate::validate::Validator::validate_struct).
+/// One call per struct-drift test; the strict recursion lives upstream,
 /// downstream repos never copy-paste [`LogicalType`](crate::LogicalType) traversal.
 pub fn assert_struct_conforms<T: serde::Serialize>(spec: &TableSchema, sample: &T) {
-    crate::validate_schema(spec).unwrap_or_else(|e| panic!("invalid schema `{}`: {e}", spec.id));
-    let value = serde_json::to_value(sample)
-        .unwrap_or_else(|e| panic!("serialize {} sample: {e}", spec.id));
-    crate::validate::validate_json_against_schema_strict(spec, &value)
+    let validator = crate::validate::Validator::strict(spec)
+        .unwrap_or_else(|e| panic!("invalid schema `{}`: {e}", spec.id));
+    validator
+        .validate_struct(sample)
         .unwrap_or_else(|e| panic!("{} sample violates locked schema: {e}", spec.id));
 }
 
@@ -289,7 +289,7 @@ pub fn assert_struct_conforms<T: serde::Serialize>(spec: &TableSchema, sample: &
 ///
 /// Absent git (missing binary, or no worktree as in tarball / `cargo
 /// package` / `.git`-less container builds): skip cleanly instead of
-/// failing - there is no commit to bind to.
+/// failing: there is no commit to bind to.
 pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &str) {
     assert!(
         repo_dir.is_dir(),
@@ -303,7 +303,7 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
     if !repo_dir.join(".git").exists() {
         if repo_dir.join(".cargo_vcs_info.json").is_file() {
             eprintln!(
-                "schema-seal: packaged tree under {} - commit binding skipped",
+                "schema-seal: packaged tree under {} (commit binding skipped)",
                 repo_dir.display()
             );
             return;
@@ -318,7 +318,7 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
         {
             if ignore_out.status.success() {
                 eprintln!(
-                    "schema-seal: gitignored tree under {} - commit binding skipped",
+                    "schema-seal: gitignored tree under {} (commit binding skipped)",
                     repo_dir.display()
                 );
                 return;
@@ -331,14 +331,14 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
         .output();
     match worktree {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("schema-seal: git binary not found - commit binding skipped");
+            eprintln!("schema-seal: git binary not found (commit binding skipped)");
             return;
         }
         Err(e) => panic!("schema-seal: git rev-parse failed to run: {e}"),
         Ok(out) if out.status.success() => {
             if String::from_utf8_lossy(&out.stdout).trim() != "true" {
                 eprintln!(
-                    "schema-seal: no git worktree under {} - commit binding skipped",
+                    "schema-seal: no git worktree under {} (commit binding skipped)",
                     repo_dir.display()
                 );
                 return;
@@ -348,7 +348,7 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.to_ascii_lowercase().contains("not a git repository") {
                 eprintln!(
-                    "schema-seal: no git worktree under {} - commit binding skipped",
+                    "schema-seal: no git worktree under {} (commit binding skipped)",
                     repo_dir.display()
                 );
                 return;
@@ -755,6 +755,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_skips_gitignored_subdir() {
         // Gitignored trees under an ancestor `.git` (e.g. `target/`
         // output): `git check-ignore` reports them ignored, so commit
@@ -784,6 +788,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_skips_bare_repo() {
         // Bare repos are not worktrees: `rev-parse --is-inside-work-tree`
         // prints `false`, so commit binding skips.
@@ -807,6 +815,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_fails_closed_on_unreadable_git() {
         // A corrupt `.git` (gitfile format error, not "not a git
         // repository") must panic, never skip: unknown git failures are
@@ -827,8 +839,12 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_skips_without_git_worktree() {
-        // Tarball / container builds: no `.git`, no commit to bind - must
+        // Tarball / container builds: no `.git`, no commit to bind; must
         // skip, never fail. `assert_specs_committed` returns normally.
         let dir = tmpdir("nogit");
         let specs = vec![spec("s", "1", false)];
@@ -866,6 +882,10 @@ mod keyless_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns git via std::process::Command; Miri cannot execute subprocesses"
+    )]
     fn specs_committed_passes_in_clean_repo_and_fails_when_dirty() {
         if std::process::Command::new("git")
             .arg("--version")

@@ -18,12 +18,29 @@
 //! `*_with_custom` variants with a mapper like
 //! `|name, params| match name { "cik" => Some(DataType::Utf8), _ => None }`
 //! (`None` falls back to the `Utf8` default).
+//!
+//! Runtime contract: [`to_sealed_arrow_schema`] derives the schema producers
+//! actually write: base fields plus per-column descriptions as field
+//! metadata and the `schema_seal.*` stamp in top-level metadata, both of
+//! which `ArrowWriter` embeds in the Parquet footer. Enforcement is the
+//! unified [`crate::Validator`] through `Validate<ArrowSchema>` (mode,
+//! stamp policy, and custom mapper carried as data), plus [`Stamped`] for
+//! pairing a schema with external metadata when a container reader drops
+//! top-level schema metadata (Parquet readers do). Batch-level enforcement
+//! lives in `arrow_batch` (`arrow-array` feature). Field descriptions are
+//! advisory write-side documentation: validation never fails because an
+//! external writer stripped them. The `schema_seal.fingerprint` stamp is
+//! an unauthenticated contract pin; cryptographic authenticity is the
+//! `SealedFile` / trust-store layer, not this module.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, IntervalUnit, Schema as ArrowSchema, TimeUnit};
 
+use crate::validate::{
+    DefaultMapper, StampPolicy, Validate, ValidationFailure, ValidationMode, Validator,
+};
 use crate::{ColumnSpec, LogicalType, SealError, TableSchema, MAX_NESTING_DEPTH};
 
 /// Shared unsized mapper behind the generic `*_with_custom` public boundary.
@@ -31,6 +48,130 @@ use crate::{ColumnSpec, LogicalType, SealError, TableSchema, MAX_NESTING_DEPTH};
 /// closures, and coerce to `&dyn Fn(...)` only inside the recursive helpers
 /// (avoiding recursive monomorphization).
 type CustomMapper<'a> = dyn Fn(&str, &BTreeMap<String, String>) -> Option<DataType> + 'a;
+
+/// Physical-type mapper for `Custom` scalars, carried by
+/// [`Validator`] so derivation (`to_arrow_schema`),
+/// validation, and batch building share one mapping. Returning `None`
+/// falls back to the documented default `Utf8` storage.
+pub trait CustomTypeMapper {
+    fn map_custom(&self, name: &str, params: &BTreeMap<String, String>) -> Option<DataType>;
+}
+
+impl CustomTypeMapper for DefaultMapper {
+    fn map_custom(&self, _name: &str, _params: &BTreeMap<String, String>) -> Option<DataType> {
+        None
+    }
+}
+
+impl<F> CustomTypeMapper for F
+where
+    F: Fn(&str, &BTreeMap<String, String>) -> Option<DataType>,
+{
+    fn map_custom(&self, name: &str, params: &BTreeMap<String, String>) -> Option<DataType> {
+        self(name, params)
+    }
+}
+
+/// Read-only string-keyed metadata source for stamp lookup: Arrow schema
+/// metadata, Parquet footer key-value metadata (via the `parquet`
+/// feature's `FileMetaData` impl), or plain maps/slices built by hand.
+pub trait MetadataMap {
+    /// Value for `key`, or `None` when absent (a present-but-valueless
+    /// entry also reads as absent).
+    fn get_meta(&self, key: &str) -> Option<&str>;
+}
+
+impl MetadataMap for BTreeMap<String, String> {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl MetadataMap for std::collections::HashMap<String, String> {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl MetadataMap for [(String, String)] {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+}
+
+impl MetadataMap for Vec<(String, String)> {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.as_slice().get_meta(key)
+    }
+}
+
+impl MetadataMap for [(&str, Option<&str>)] {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.iter().find(|(k, _)| *k == key).and_then(|(_, v)| *v)
+    }
+}
+
+impl MetadataMap for [(&str, String)] {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl MetadataMap for [(&str, &str)] {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        self.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+}
+
+impl<T: MetadataMap + ?Sized> MetadataMap for &T {
+    fn get_meta(&self, key: &str) -> Option<&str> {
+        (**self).get_meta(key)
+    }
+}
+
+/// A validation target paired with an external metadata source for stamp
+/// lookup. When validating `Stamped<ArrowSchema, M>` or
+/// `Stamped<RecordBatch, M>`, each `schema_seal.*` key is looked up in
+/// `metadata` first and in the target's own schema metadata second,
+/// the fallback that makes Parquet read-back work, where the reader
+/// drops top-level Arrow metadata but the footer still carries the
+/// stamp (see `TableSchema::seal_metadata`).
+pub struct Stamped<'a, T: ?Sized, M> {
+    pub inner: &'a T,
+    pub metadata: M,
+}
+
+impl TableSchema {
+    /// The `schema_seal.*` stamp as `(key, value)` pairs, for external
+    /// containers that cannot carry Arrow schema metadata: pass these
+    /// to `WriterProperties::set_key_value_metadata` (or the `parquet`
+    /// feature's `seal_writer_properties`) so the stamp survives in the
+    /// Parquet footer next to the embedded `ARROW:schema`.
+    pub fn seal_metadata(&self) -> [(&'static str, String); 3] {
+        [
+            (META_SCHEMA_SEAL_ID, self.id.clone()),
+            (META_SCHEMA_SEAL_VERSION, self.version.clone()),
+            (META_SCHEMA_SEAL_FINGERPRINT, self.fingerprint_hex()),
+        ]
+    }
+}
+
+/// Top-level Arrow schema metadata key: locked schema `id`. Stamped by
+/// [`to_sealed_arrow_schema`], checked by the validator stamp policy, and
+/// mirrored as Parquet footer key-value metadata by batch consumers
+/// (e.g. `WriterProperties::set_key_value_metadata`).
+pub const META_SCHEMA_SEAL_ID: &str = "schema_seal.id";
+/// Top-level Arrow schema metadata key: locked schema `version`.
+pub const META_SCHEMA_SEAL_VERSION: &str = "schema_seal.version";
+/// Top-level Arrow schema metadata key: SHA-256 fingerprint (hex) of the
+/// canonical spec bytes.
+pub const META_SCHEMA_SEAL_FINGERPRINT: &str = "schema_seal.fingerprint";
+/// Field metadata key carrying [`ColumnSpec::description`], attached by
+/// [`to_sealed_arrow_schema`] and persisted by `ArrowWriter` in the Parquet
+/// footer (surfaces as `field.metadata["description"]` in pyarrow/HF datasets).
+pub const FIELD_METADATA_DESCRIPTION: &str = "description";
 
 /// Map a [`LogicalType`] to an Arrow [`DataType`].
 ///
@@ -195,6 +336,323 @@ pub fn to_arrow_schema_with_custom(
         .map(|c| to_arrow_field_depth(c, &custom, 0))
         .collect();
     Ok(ArrowSchema::new(fields?))
+}
+
+/// Derive the sealed runtime Arrow [`ArrowSchema`]: like [`to_arrow_schema`],
+/// plus each column's `description` re-attached as field metadata
+/// ([`FIELD_METADATA_DESCRIPTION`]) and the seal stamped into the top-level
+/// metadata ([`META_SCHEMA_SEAL_ID`] / [`META_SCHEMA_SEAL_VERSION`] /
+/// [`META_SCHEMA_SEAL_FINGERPRINT`]). `ArrowWriter` persists both in the
+/// Parquet footer, so every shard carries the contract it was written under.
+/// [`to_arrow_schema`] itself stays stamp-free for existing consumers.
+pub fn to_sealed_arrow_schema(spec: &TableSchema) -> Result<ArrowSchema, SealError> {
+    to_sealed_arrow_schema_with_custom(spec, |_, _| None)
+}
+
+/// Sealed variant of [`to_arrow_schema_with_custom`] (see
+/// [`to_sealed_arrow_schema`]).
+pub fn to_sealed_arrow_schema_with_custom(
+    spec: &TableSchema,
+    custom: impl Fn(&str, &BTreeMap<String, String>) -> Option<DataType>,
+) -> Result<ArrowSchema, SealError> {
+    let derived = to_arrow_schema_with_custom(spec, custom)?;
+    attach_descriptions_and_stamp(spec, derived)
+}
+
+/// Positional description attach + seal stamp over an already-derived
+/// schema. Split out so the mismatch guards below are unit-testable with
+/// a hand-built `derived` schema (the production converter derives from
+/// the same spec, so the guards can never fire through it).
+fn attach_descriptions_and_stamp(
+    spec: &TableSchema,
+    derived: ArrowSchema,
+) -> Result<ArrowSchema, SealError> {
+    // The description attach below is positional: refuse (instead of
+    // silently misattaching) if the base converter ever changes field
+    // count, order, or names.
+    if derived.fields().len() != spec.columns.len() {
+        return Err(SealError::InvalidSchema(format!(
+            "spec `{}`: Arrow conversion changed field count ({} -> {})",
+            spec.id,
+            spec.columns.len(),
+            derived.fields().len()
+        )));
+    }
+    let mut fields = Vec::with_capacity(spec.columns.len());
+    for (field, column) in derived.fields().iter().zip(&spec.columns) {
+        if field.name() != &column.name {
+            return Err(SealError::InvalidSchema(format!(
+                "spec `{}`: Arrow conversion reordered fields at `{}`",
+                spec.id, column.name
+            )));
+        }
+        let mut field = (**field).clone();
+        if let Some(description) = &column.description {
+            // Merge into any metadata the base converter produced.
+            let mut metadata = field.metadata().clone();
+            metadata.insert(FIELD_METADATA_DESCRIPTION.to_string(), description.clone());
+            field = field.with_metadata(metadata);
+        }
+        fields.push(field);
+    }
+    let mut metadata = derived.metadata().clone();
+    metadata.insert(META_SCHEMA_SEAL_ID.to_string(), spec.id.clone());
+    metadata.insert(META_SCHEMA_SEAL_VERSION.to_string(), spec.version.clone());
+    metadata.insert(
+        META_SCHEMA_SEAL_FINGERPRINT.to_string(),
+        spec.fingerprint_hex(),
+    );
+    Ok(ArrowSchema::new_with_metadata(fields, metadata))
+}
+
+fn validation_failure(path: impl Into<String>, message: impl Into<String>) -> ValidationFailure {
+    ValidationFailure {
+        path: path.into(),
+        message: message.into(),
+    }
+}
+
+/// Expected `DataType` for one column under `mapper` (`Custom` defaults
+/// to `Utf8` when the mapper returns `None`). Shared by schema and batch
+/// validation so schemas derived via `*_with_custom` converters validate
+/// through the same mapper that derived them.
+fn expected_data_type<M: CustomTypeMapper>(
+    spec: &TableSchema,
+    column: &ColumnSpec,
+    mapper: &M,
+) -> Result<DataType, ValidationFailure> {
+    to_arrow_type_with_custom(&column.logical_type, |name, params| {
+        mapper.map_custom(name, params)
+    })
+    .map_err(|e| validation_failure(column.name.clone(), format!("spec `{}`: {e}", spec.id)))
+}
+
+fn check_field<M: CustomTypeMapper>(
+    spec: &TableSchema,
+    column: &ColumnSpec,
+    actual: &Field,
+    mapper: &M,
+) -> Result<(), ValidationFailure> {
+    let expected = expected_data_type(spec, column, mapper)?;
+    if actual.data_type() != &expected {
+        return Err(validation_failure(
+            column.name.clone(),
+            format!(
+                "column `{}` expected {expected:?}, got {:?}",
+                column.name,
+                actual.data_type()
+            ),
+        ));
+    }
+    if actual.is_nullable() != column.nullable {
+        return Err(validation_failure(
+            column.name.clone(),
+            format!(
+                "column `{}` nullability mismatch (expected field nullable={}, got {})",
+                column.name,
+                column.nullable,
+                actual.is_nullable()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Schema walker behind `Validate<ArrowSchema>` / `Validate<Stamped<..>>`
+/// and batch assembly. `stamp_lookup` resolves each `schema_seal.*` key
+/// (external metadata first, schema metadata second; see [`Stamped`]).
+pub(crate) fn validate_arrow_schema_inner<M: CustomTypeMapper>(
+    spec: &TableSchema,
+    fingerprint_hex: &str,
+    mode: ValidationMode,
+    stamp: StampPolicy,
+    actual: &ArrowSchema,
+    stamp_lookup: &dyn Fn(&str) -> Option<String>,
+    mapper: &M,
+) -> Result<(), ValidationFailure> {
+    // Every caller is a `Validator` method, and construction already
+    // rejected duplicate spec column names via `crate::validate_schema`
+    // (a duplicated name would otherwise resolve the same actual field
+    // twice in the by-name branches). Assert that invariant in debug
+    // builds only: no per-call allocation on the hot path.
+    debug_assert!(
+        spec.columns
+            .iter()
+            .enumerate()
+            .all(|(i, column)| spec.columns[..i]
+                .iter()
+                .all(|prev| prev.name != column.name)),
+        "duplicate spec column names must fail Validator construction"
+    );
+    match mode {
+        ValidationMode::Strict => {
+            if actual.fields().len() != spec.columns.len() {
+                return Err(validation_failure(
+                    spec.id.clone(),
+                    format!(
+                        "expected {} columns, got {}",
+                        spec.columns.len(),
+                        actual.fields().len()
+                    ),
+                ));
+            }
+            if spec.order_significant {
+                for (i, (actual_field, column)) in
+                    actual.fields().iter().zip(&spec.columns).enumerate()
+                {
+                    if actual_field.name() != &column.name {
+                        return Err(validation_failure(
+                            column.name.clone(),
+                            format!(
+                                "column {i} expected `{}`, got `{}`",
+                                column.name,
+                                actual_field.name()
+                            ),
+                        ));
+                    }
+                    check_field(spec, column, actual_field, mapper)?;
+                }
+            } else {
+                for column in &spec.columns {
+                    // `field_with_name` returns the first match only, which
+                    // would leave a duplicate occurrence unchecked.
+                    let mut matches = actual.fields().iter().filter(|f| f.name() == &column.name);
+                    let Some(actual_field) = matches.next() else {
+                        return Err(validation_failure(
+                            column.name.clone(),
+                            format!("expected field `{}` exactly once: not found", column.name),
+                        ));
+                    };
+                    if matches.next().is_some() {
+                        return Err(validation_failure(
+                            column.name.clone(),
+                            format!(
+                                "expected field `{}` exactly once: duplicate field",
+                                column.name
+                            ),
+                        ));
+                    }
+                    check_field(spec, column, actual_field, mapper)?;
+                }
+            }
+        }
+        ValidationMode::Open => {
+            // Reader semantics: extra columns are ignored and missing
+            // nullable columns are tolerated; missing non-nullable
+            // columns still fail. When order is significant, surviving
+            // columns must keep their relative spec order.
+            let mut last_idx: Option<usize> = None;
+            for column in &spec.columns {
+                // Collect every occurrence: `field_with_name` returns the
+                // first match only, so a second field with the same name
+                // (even of a different type, or with nulls in a batch)
+                // would otherwise escape type/nullability/null checks.
+                let mut matches = actual
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.name() == &column.name);
+                let Some((idx, actual_field)) = matches.next() else {
+                    if column.nullable {
+                        continue;
+                    }
+                    return Err(validation_failure(
+                        column.name.clone(),
+                        format!("expected field `{}` exactly once: not found", column.name),
+                    ));
+                };
+                if matches.next().is_some() {
+                    return Err(validation_failure(
+                        column.name.clone(),
+                        format!(
+                            "expected field `{}` exactly once: duplicate field",
+                            column.name
+                        ),
+                    ));
+                }
+                check_field(spec, column, actual_field, mapper)?;
+                if spec.order_significant {
+                    if last_idx.is_some_and(|last| idx < last) {
+                        return Err(validation_failure(
+                            column.name.clone(),
+                            format!("column `{}` out of order", column.name),
+                        ));
+                    }
+                    last_idx = Some(idx);
+                }
+            }
+        }
+    }
+    match stamp {
+        StampPolicy::Ignore => {}
+        StampPolicy::Required | StampPolicy::Optional => {
+            // Resolve all three keys up front: `Optional` is all-or-none,
+            // so a partially stamped artifact (e.g. `id`/`version`
+            // present, `fingerprint` stripped) fails instead of passing
+            // on the keys that happen to be present.
+            let entries = [
+                (META_SCHEMA_SEAL_ID, spec.id.as_str()),
+                (META_SCHEMA_SEAL_VERSION, spec.version.as_str()),
+                (META_SCHEMA_SEAL_FINGERPRINT, fingerprint_hex),
+            ];
+            let found: [Option<String>; 3] = [
+                stamp_lookup(entries[0].0),
+                stamp_lookup(entries[1].0),
+                stamp_lookup(entries[2].0),
+            ];
+            if stamp == StampPolicy::Optional && found.iter().all(Option::is_none) {
+                return Ok(());
+            }
+            for ((key, expected), found) in entries.into_iter().zip(found) {
+                if found.as_deref() != Some(expected) {
+                    return Err(validation_failure(
+                        key,
+                        format!("missing or mismatched seal (expected {expected})"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl<M: CustomTypeMapper> Validate<ArrowSchema> for Validator<'_, M> {
+    fn validate(&self, target: &ArrowSchema) -> Result<(), ValidationFailure> {
+        let lookup = |key: &str| target.metadata().get(key).cloned();
+        validate_arrow_schema_inner(
+            self.spec(),
+            self.fingerprint_hex(),
+            self.mode(),
+            self.stamp_policy(),
+            target,
+            &lookup,
+            self.mapper(),
+        )
+    }
+}
+
+impl<M: CustomTypeMapper, S: MetadataMap> Validate<Stamped<'_, ArrowSchema, S>>
+    for Validator<'_, M>
+{
+    fn validate(&self, target: &Stamped<'_, ArrowSchema, S>) -> Result<(), ValidationFailure> {
+        let schema = target.inner;
+        let lookup = |key: &str| {
+            target
+                .metadata
+                .get_meta(key)
+                .map(str::to_owned)
+                .or_else(|| schema.metadata().get(key).cloned())
+        };
+        validate_arrow_schema_inner(
+            self.spec(),
+            self.fingerprint_hex(),
+            self.mode(),
+            self.stamp_policy(),
+            schema,
+            &lookup,
+            self.mapper(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +940,403 @@ mod tests {
             };
         }
         assert!(matches!(to_arrow_type(&inner), Err(SealError::BadType(_))));
+    }
+
+    fn seal_spec(order_significant: bool) -> TableSchema {
+        TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant,
+            columns: vec![
+                ColumnSpec::new("ticker", LogicalType::Utf8, false, "T."),
+                ColumnSpec::new("cik", LogicalType::Utf8, true, "C."),
+                ColumnSpec::new("adequate", LogicalType::Boolean, false, "A."),
+            ],
+        }
+    }
+
+    fn validate_arrow_schema(
+        spec: &TableSchema,
+        schema: &ArrowSchema,
+    ) -> Result<(), ValidationFailure> {
+        crate::Validator::strict(spec)
+            .expect("valid spec")
+            .validate(schema)
+    }
+
+    fn rebuild(schema: &ArrowSchema, fields: Vec<Field>) -> ArrowSchema {
+        ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+    }
+
+    fn cloned_fields(schema: &ArrowSchema) -> Vec<Field> {
+        schema.fields().iter().map(|f| (**f).clone()).collect()
+    }
+
+    #[test]
+    fn sealed_schema_stamps_seal_and_descriptions() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+        assert_eq!(
+            sealed
+                .metadata()
+                .get(META_SCHEMA_SEAL_ID)
+                .map(String::as_str),
+            Some("demo")
+        );
+        assert_eq!(
+            sealed
+                .metadata()
+                .get(META_SCHEMA_SEAL_VERSION)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            sealed
+                .metadata()
+                .get(META_SCHEMA_SEAL_FINGERPRINT)
+                .map(String::as_str),
+            Some(spec.fingerprint_hex().as_str())
+        );
+        for (field, description) in sealed.fields().iter().zip(["T.", "C.", "A."]) {
+            assert_eq!(
+                field
+                    .metadata()
+                    .get(FIELD_METADATA_DESCRIPTION)
+                    .map(String::as_str),
+                Some(description)
+            );
+        }
+        // The plain converter stays stamp- and description-free.
+        let plain = to_arrow_schema(&spec).unwrap();
+        assert!(plain.metadata().get(META_SCHEMA_SEAL_ID).is_none());
+        assert!(plain
+            .field(0)
+            .metadata()
+            .get(FIELD_METADATA_DESCRIPTION)
+            .is_none());
+        validate_arrow_schema(&spec, &sealed).unwrap();
+    }
+
+    #[test]
+    fn validate_arrow_schema_rejects_drift() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+
+        // Column count.
+        let mut fields = cloned_fields(&sealed);
+        fields.pop();
+        let err = validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap_err();
+        assert!(
+            err.to_string().contains("expected 3 columns, got 2"),
+            "{err}"
+        );
+
+        // Positional order (order_significant).
+        let mut fields = cloned_fields(&sealed);
+        fields.swap(0, 1);
+        let err = validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column 0 expected `ticker`, got `cik`"),
+            "{err}"
+        );
+
+        // Type.
+        let mut fields = cloned_fields(&sealed);
+        let f = &fields[1];
+        fields[1] = Field::new(f.name(), DataType::Int64, f.is_nullable())
+            .with_metadata(f.metadata().clone());
+        let err = validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column `cik` expected Utf8, got Int64"),
+            "{err}"
+        );
+
+        // Nullability, both directions.
+        let mut fields = cloned_fields(&sealed);
+        let f = &fields[1];
+        fields[1] =
+            Field::new(f.name(), f.data_type().clone(), false).with_metadata(f.metadata().clone());
+        let err = validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column `cik` nullability mismatch"),
+            "{err}"
+        );
+        let mut fields = cloned_fields(&sealed);
+        let f = &fields[0];
+        fields[0] =
+            Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone());
+        let err = validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column `ticker` nullability mismatch"),
+            "{err}"
+        );
+
+        // Seal stamp: missing, wrong version, wrong fingerprint.
+        let bare = ArrowSchema::new(cloned_fields(&sealed));
+        let err = validate_arrow_schema(&spec, &bare).unwrap_err();
+        assert!(err.to_string().contains("schema_seal.id"), "{err}");
+
+        let mut meta = sealed.metadata().clone();
+        meta.insert(META_SCHEMA_SEAL_VERSION.to_string(), "999".to_string());
+        let wrong_version = ArrowSchema::new_with_metadata(cloned_fields(&sealed), meta);
+        let err = validate_arrow_schema(&spec, &wrong_version).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing or mismatched seal (expected 1)"),
+            "{err}"
+        );
+
+        let mut meta = sealed.metadata().clone();
+        meta.insert(META_SCHEMA_SEAL_FINGERPRINT.to_string(), "00".to_string());
+        let wrong_fp = ArrowSchema::new_with_metadata(cloned_fields(&sealed), meta);
+        let err = validate_arrow_schema(&spec, &wrong_fp).unwrap_err();
+        assert!(err.to_string().contains("schema_seal.fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn validate_arrow_schema_unordered_matches_by_name() {
+        let spec = seal_spec(false);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+
+        let mut fields = cloned_fields(&sealed);
+        fields.reverse();
+        validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap();
+
+        let mut fields = cloned_fields(&sealed);
+        let f = &fields[1];
+        fields[1] = Field::new("ciq", f.data_type().clone(), f.is_nullable())
+            .with_metadata(f.metadata().clone());
+        let err = validate_arrow_schema(&spec, &rebuild(&sealed, fields)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected field `cik` exactly once"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_arrow_schema_rejects_duplicate_spec_columns() {
+        // Duplicate spec names must fail instead of resolving `a` twice
+        // and silently ignoring the undeclared `extra` field (which
+        // would otherwise satisfy the length check).
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: false,
+            columns: vec![col("a", LogicalType::Utf8), col("a", LogicalType::Utf8)],
+        };
+        let err = crate::Validator::strict(&spec)
+            .expect_err("duplicate spec names must fail Validator construction");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(err.to_string().contains("`a`"), "{err}");
+    }
+    #[test]
+    fn open_mode_allows_extra_and_missing_nullable_but_not_missing_required() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+        let open = crate::Validator::open(&spec).unwrap();
+
+        // Extra column tolerated; relative order of survivors preserved.
+        let mut fields = cloned_fields(&sealed);
+        fields.push(Field::new("future", DataType::Utf8, true));
+        open.validate(&rebuild(&sealed, fields)).unwrap();
+
+        // Missing nullable `cik` tolerated.
+        let mut fields = cloned_fields(&sealed);
+        fields.remove(1);
+        open.validate(&rebuild(&sealed, fields)).unwrap();
+
+        // Missing non-nullable `ticker` still fails.
+        let mut fields = cloned_fields(&sealed);
+        fields.remove(0);
+        let err = open.validate(&rebuild(&sealed, fields)).unwrap_err();
+        assert!(err.to_string().contains("ticker"), "{err}");
+
+        // Order-significant reorder still fails in open mode.
+        let mut fields = cloned_fields(&sealed);
+        fields.swap(0, 2);
+        assert!(open.validate(&rebuild(&sealed, fields)).is_err());
+    }
+
+    #[test]
+    fn open_mode_rejects_duplicate_actual_fields() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+        let open = crate::Validator::open(&spec).unwrap();
+
+        // Duplicate of the non-nullable `ticker`, with a conflicting
+        // type on the second occurrence: must fail, not validate only
+        // the first match.
+        let mut fields = cloned_fields(&sealed);
+        fields.push(Field::new("ticker", DataType::Int64, false));
+        let err = open.validate(&rebuild(&sealed, fields)).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(err.to_string().contains("ticker"), "{err}");
+
+        // Duplicate of the nullable `cik` also fails: nullable only
+        // tolerates absence, never ambiguity.
+        let mut fields = cloned_fields(&sealed);
+        fields.push(Field::new("cik", DataType::Int64, true));
+        let err = open.validate(&rebuild(&sealed, fields)).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(err.to_string().contains("cik"), "{err}");
+    }
+
+    #[test]
+    fn stamp_policies_optional_and_ignore() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+        let bare = ArrowSchema::new(cloned_fields(&sealed));
+
+        // Required (default) rejects the unstamped schema.
+        assert!(validate_arrow_schema(&spec, &bare).is_err());
+        // Optional allows absent stamp but rejects a mismatched one.
+        let optional = crate::Validator::strict(&spec)
+            .unwrap()
+            .with_stamp(crate::StampPolicy::Optional);
+        optional.validate(&bare).unwrap();
+        // A fully stamped schema passes Optional too.
+        optional.validate(&sealed).unwrap();
+        let mut meta = sealed.metadata().clone();
+        meta.insert(META_SCHEMA_SEAL_VERSION.to_string(), "999".to_string());
+        let wrong = ArrowSchema::new_with_metadata(cloned_fields(&sealed), meta);
+        assert!(optional.validate(&wrong).is_err());
+        // All-or-none: `id` + `version` present (and correct) with
+        // `fingerprint` stripped must fail, on the fingerprint key.
+        let mut partial_meta = std::collections::HashMap::new();
+        partial_meta.insert(META_SCHEMA_SEAL_ID.to_string(), spec.id.clone());
+        partial_meta.insert(META_SCHEMA_SEAL_VERSION.to_string(), spec.version.clone());
+        let partial = ArrowSchema::new_with_metadata(cloned_fields(&sealed), partial_meta);
+        let err = optional.validate(&partial).unwrap_err();
+        assert!(err.to_string().contains("schema_seal.fingerprint"), "{err}");
+        // Ignore skips the stamp entirely.
+        let ignore = crate::Validator::strict(&spec)
+            .unwrap()
+            .with_stamp(crate::StampPolicy::Ignore);
+        ignore.validate(&bare).unwrap();
+        ignore.validate(&wrong).unwrap();
+    }
+
+    #[test]
+    fn stamped_falls_back_to_schema_metadata_per_key() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+        let bare = ArrowSchema::new(cloned_fields(&sealed));
+        let strict = crate::Validator::strict(&spec).unwrap();
+
+        // Stamp supplied externally (the Parquet footer shape): the
+        // unstamped inner schema validates through Stamped.
+        let pairs = spec.seal_metadata();
+        let stamped = Stamped {
+            inner: &bare,
+            metadata: pairs.as_slice(),
+        };
+        strict.validate(&stamped).unwrap();
+
+        // External metadata wins over a conflicting schema stamp...
+        let mut meta = sealed.metadata().clone();
+        meta.insert(META_SCHEMA_SEAL_VERSION.to_string(), "999".to_string());
+        let wrong = ArrowSchema::new_with_metadata(cloned_fields(&sealed), meta);
+        let stamped = Stamped {
+            inner: &wrong,
+            metadata: pairs.as_slice(),
+        };
+        strict.validate(&stamped).unwrap();
+        // ...and a wrong external value fails even with a correct schema.
+        let bad: [(&str, Option<&str>); 1] = [(META_SCHEMA_SEAL_FINGERPRINT, Some("00"))];
+        let stamped = Stamped {
+            inner: &sealed,
+            metadata: bad.as_slice(),
+        };
+        let err = strict.validate(&stamped).unwrap_err();
+        assert!(err.to_string().contains("schema_seal.fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn custom_mapper_flows_through_validation() {
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "cik",
+                LogicalType::custom_with_params("cik", [("digits", "10")]),
+                true,
+                "C.",
+            )],
+        };
+        // Derived with the same closure mapper the validator carries.
+        let mapper = |name: &str, _params: &BTreeMap<String, String>| {
+            (name == "cik").then_some(DataType::Int64)
+        };
+        let schema = to_sealed_arrow_schema_with_custom(&spec, mapper).unwrap();
+        // Default validator rejects the Int64 custom storage...
+        assert!(validate_arrow_schema(&spec, &schema).is_err());
+        // ...the mapper-carrying validator accepts it.
+        let validator = crate::Validator::strict(&spec)
+            .unwrap()
+            .with_custom_mapper(mapper);
+        validator.validate(&schema).unwrap();
+    }
+
+    #[test]
+    fn seal_metadata_round_trips_the_stamp() {
+        let spec = seal_spec(true);
+        let sealed = to_sealed_arrow_schema(&spec).unwrap();
+        let pairs = spec.seal_metadata();
+        assert_eq!(pairs.len(), 3);
+        for (key, value) in &pairs {
+            assert_eq!(
+                sealed.metadata().get(key).map(String::as_str),
+                Some(value.as_str()),
+                "{key}"
+            );
+        }
+        assert_eq!(pairs[0].0, META_SCHEMA_SEAL_ID);
+        assert_eq!(pairs[1].0, META_SCHEMA_SEAL_VERSION);
+        assert_eq!(pairs[2].0, META_SCHEMA_SEAL_FINGERPRINT);
+    }
+
+    #[test]
+    fn sealed_attach_guards_reject_mismatched_derived_schemas() {
+        // The production converter derives from the same spec, so these
+        // guards can only fire on a mismatched hand-built schema; the
+        // helper is exercised directly to prove it refuses instead of
+        // silently misattaching descriptions.
+        let spec = seal_spec(true);
+        let too_few = ArrowSchema::new(vec![Field::new("cik", DataType::Utf8, true)]);
+        let err = attach_descriptions_and_stamp(&spec, too_few).unwrap_err();
+        assert!(err.to_string().contains("changed field count"), "{err}");
+        let renamed = ArrowSchema::new(vec![
+            Field::new("other", DataType::Utf8, false),
+            Field::new("cik", DataType::Utf8, true),
+            Field::new("adequate", DataType::Boolean, false),
+        ]);
+        let err = attach_descriptions_and_stamp(&spec, renamed).unwrap_err();
+        assert!(err.to_string().contains("reordered fields"), "{err}");
+    }
+
+    #[test]
+    fn expected_data_type_surfaces_over_depth_conversion_errors() {
+        // Unreachable through `Validator` (construction rejects over-deep
+        // specs), so call the shared helper directly: the conversion
+        // error must surface as a `ValidationFailure`, not a panic.
+        let spec = seal_spec(true);
+        let mut deep = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep = LogicalType::List {
+                element: Box::new(deep),
+            };
+        }
+        let column = col("deep", deep);
+        let err = expected_data_type(&spec, &column, &crate::DefaultMapper).unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 }

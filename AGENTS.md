@@ -25,56 +25,127 @@ exactly on every release; the `0.2.0` bump missed `README.md` and the
 
 ## 2. Touch every location that applies to the bump kind
 
-Patch bumps (`Z` changes) touch items 1-3 only. Minor bumps (`Y`
-changes) touch items 1-6: items 4-6 are **minor-bump only** and must
-be skipped on patches (applying them on a patch would corrupt
-`SECURITY.md` and churn pins for no reason).
+Every bump (patch `Z` or minor `Y`) touches items 1-3 and then runs
+`cargo xtask`, which rewrites
+`.oxdock/template/_global/values.json` and
+`.oxdock/template/readme/fragments/rendering-demo.md.tmpl` (the
+pre-rendered Markdown table) and re-renders `README.md`,
+`SPEC.md`, `SECURITY.md`, `AGENTS.md`, and
+`.github/workflows/svg-freshness.yml` from the templates under
+`.oxdock/`,
+so the `SPEC.md` title (`Spec vX.Y.Z`) tracks patch bumps too, and
+the README pin / series spellings track minor bumps. There is no
+patch/minor split for rendered files: skipping the render leaves
+stale version spellings that the render-freshness CI job
+(`cargo xtask` + `git diff`) fails on. Items 4-6 below separate the
+automatic render (every bump) from the template *content* edits,
+which are minor-bump only.
 
-1. `Cargo.toml`: `version = "X.Y.Z"`.
+1. `Cargo.toml`: `[workspace.package] version = "X.Y.Z"` (the
+   `[package]` inherits it; the templates below derive every rendered
+   spelling from this one value via `cargo xtask`).
 2. `Cargo.lock`: regenerate with `cargo check --workspace`, then confirm
    the `name = "schema-seal"` entry reads the new version. Never
    hand-edit the lockfile version without running `cargo check`.
-3. `CHANGELOG.md`: rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`
-   (UTC date), then restore a fresh empty `## [Unreleased]` heading
-   above the new entry for the next cycle. Keep history rows (`0.1.1`,
+3. `CHANGELOG.md`: put `## [X.Y.Z] - YYYY-MM-DD` (UTC date) as the
+   newest entry directly below the preamble, with no section above it.
+   Keep history rows (`0.1.1`,
    `0.1.0`) untouched. Maintenance-only patch releases get one
    maintenance line
    ("No API, wire-format, or fingerprint changes."); additive `0.x`
    patches list their `### Added` / `### Changed` bullets like a minor,
    and minor releases keep their `### Added` entries.
-4. `SPEC.md` (minor-bump only):
-   - Title line: `# schema-seal — Spec vX.Y.Z`.
-   - Series references in §7 (deferred design) and §9 (key management):
-     `` `0.Y.x` `` must match the new minor series.
-   - Opening abstract (lines 3-4): must name every column kind §3
-     documents (nested struct columns, homogeneous lists, custom
-     scalar types). Add any new kind here when §3 gains one.
-   - §3 must document the wire form of any new `LogicalType`
+4. `SPEC.md` (render every bump; content edits minor-bump only;
+   edit the template, never the output):
+   - `.oxdock/template/spec/SPEC.md.tmpl` carries
+     `{{ $global.version }}` in the title line (`# schema-seal — Spec vX.Y.Z`)
+     and `{{ $global.version_series }}` in the §7 (deferred design)
+     and §9 (key management) series references (`` `0.Y.x` ``);
+     `cargo xtask` renders both from `[workspace.package] version`
+     on every bump (the title's patch component moves on patches;
+     the series spelling only moves on minors).
+   - Minor-bump content: opening abstract (lines 3-4) must name
+     every column kind §3 documents (nested struct columns,
+     homogeneous lists, custom scalar types): add any new kind
+     here when §3 gains one.
+   - Minor-bump content: §3 must document the wire form of any new
+     `LogicalType`
      (e.g. `` `List { element }` | `{"list":{"element":"utf8"}}` ``).
-5. `SECURITY.md` (minor-bump only): supported-versions table lists
-   the new `0.Y.x` row as `:white_check_mark:` and demotes the old
-   series row to `:x:`.
-6. `README.md` (`## Installation`, minor-bump only): update **both** snippet lines
-   (`schema-seal = "0.Y"` and the commented `arrow`-feature line).
-   Cargo `0.x` resolution (`"0.1"` means `>=0.1.0, <0.2.0`) never
-   resolves across minors, so a stale pin makes every later README
-   example fail to compile.
+5. `SECURITY.md` (render every bump; content edit minor-bump only):
+   edit `.oxdock/template/security/SECURITY.md.tmpl`: the supported
+   row renders from `{{ $global.version_series }}` on every bump
+   (unchanged spelling on patches), and on a minor bump the old
+   series additionally gets a new `:x:` row below it in the
+   template; `cargo xtask` then renders both.
+6. `README.md` (render every bump): the `## Installation` snippet
+   lines (`schema-seal = "0.Y"` and the commented `arrow` /
+   `arrow-array` feature lines) live in
+   `.oxdock/template/readme/README.md.tmpl` as
+   `{{ $global.version_req }}`, rendered by `cargo xtask` from
+   `[workspace.package] version` on every bump (the pin spelling
+   only changes on minors). Cargo `0.x` resolution
+   (`"0.1"` means `>=0.1.0, <0.2.0`) never resolves across minors,
+   so a stale pin makes every later README example fail to compile;
+   the render-freshness CI job (`cargo xtask` + `git diff`) fails
+   the build if the rendered pin ever lags the manifest. The README
+   table of contents is generated by oxdock-render itself: the
+   `{{ DEFER::DEFER("MARKDOWN::TOC", [...]) }}` placeholder under a
+   plain `**Contents**` label invokes `MARKDOWN::TOC` over the fully
+   rendered document in the deferred pass, so it tracks template
+   headings automatically with no hook or generated values file.
+   The Schema rendering section's pre-rendered Markdown table is separate:
+   `cargo xtask` generates it at
+   `.oxdock/template/readme/fragments/rendering-demo.md.tmpl`,
+   embedded as `{{ $files.local.rendering-demo }}`, so edit
+   `examples/rendering_demo_markdown.rs` (not the fragment file)
+   to change that table.
 
 ## 3. Prose rules (release-blocking)
 
-- No hardcoded *self-crate* version in prose outside the `README.md`
-  installation snippets. Third-party dependency majors named in prose
-  (e.g. `arrow-schema`/`parquet` v60 in `README.md`) are fine and out
-  of scope for this rule.
+- No hardcoded *self-crate* version in prose outside the rendered
+  outputs (`README.md` installation snippets, `SPEC.md` title and
+  series references, `SECURITY.md` supported row). In the templates
+  under `.oxdock/template/`, spell versions only as
+  `{{ $global.version }}`, `{{ $global.version_req }}`, or
+  `{{ $global.version_series }}` (derived by `cargo xtask` from
+  `[workspace.package] version`); never edit `README.md`, `SPEC.md`,
+  `AGENTS.md`, or `.github/workflows/svg-freshness.yml` directly;
+  edit templates and re-render. Third-party
+  dependency majors named in prose (e.g. `arrow-schema`/`parquet` v60
+  in `README.md`) are fine and out of scope for this rule.
 - New user-facing prose (`README.md`, `CHANGELOG.md` entries,
-  `SECURITY.md`) uses hyphens, not em dashes. The historical `—` in
-  the `SPEC.md` title (required by §2 item 4) and pre-existing
-  rustdoc comments is grandfathered: do not churn it, do not copy it
-  into new prose.
+  `SECURITY.md`) uses em dashes (`—` unspaced) for parenthetical
+  breaks, never a spaced-hyphen dash substitute. Hyphens remain
+  for compound words, list markers, and the date separator in
+  changelog release headings.
 - `SPEC.md` §10 vector stays byte-exact; never point the spec at test
   files or gate numbers.
 
 ## 4. Verify before tagging
+
+`cargo xtask` requires the precompiled `oxdock-render` binary on
+`PATH`, or `OXDOCK_RENDER=/path/to/oxdock-render` pointing at it.
+The pinned renderer release is a set of oxdock-render global
+values in `.oxdock/template/_global/render-pin.json` (merged into
+`$global` via `render.json`, alongside xtask's generated version
+trio in `values.json`): the release tag
+(`$global.oxdock_render_version`), the upstream setup action's
+immutable commit SHA for that tag
+(`$global.oxdock_render_action_sha`), and the extracted binary's
+SHA-256 (`$global.oxdock_render_bin_sha256`).
+`.github/workflows/svg-freshness.yml` (itself a rendered target
+from `.oxdock/template/github-actions/`) renders all three: the
+`jzombie/rust-oxdock` action ref is the commit SHA (tag in the
+trailing comment, matching the other SHA-pinned actions), its
+`version` input is the tag (with `product: oxdock-render`), and a
+verify step checks the installed binary against the checked-in
+digest before `cargo xtask` runs, so a replaced release asset fails
+closed. Bump the renderer by editing `render-pin.json` only
+(tag + action commit for that tag + binary digest of its extracted
+`oxdock-render`), then `cargo xtask`.
+Without the binary the render step fails closed with install
+instructions. It is not a Cargo
+dependency, so `cargo test`/`clippy` never need it.
 
 ```sh
 cargo test --workspace --all-targets --all-features
@@ -82,6 +153,8 @@ cargo test --workspace --doc --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo fmt --check
+cargo xtask
+git diff --exit-code -- README.md SPEC.md SECURITY.md AGENTS.md .github/workflows/svg-freshness.yml assets .oxdock/template/_global/values.json .oxdock/template/readme/fragments/rendering-demo.md.tmpl
 grep -rn '"0\.' README.md
 grep -rnE '0\.[0-9]+\.x|Spec v0\.' SPEC.md SECURITY.md
 ```

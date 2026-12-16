@@ -1080,9 +1080,10 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "schema-seal"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "arrow",
+ "arrow-array",
  "arrow-schema",
  "base64",
  "clap",
@@ -1405,6 +1406,10 @@ checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link 0.101.0",
 ]
+
+[[package]]
+name = "xtask"
+version = "0.3.0"
 
 [[package]]
 name = "zerocopy"

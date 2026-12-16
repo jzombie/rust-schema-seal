@@ -70,6 +70,7 @@ pub mod testing;
 /// [`TableSchema`] (read/write-path counterpart to [`diff`]). See
 /// [`validate`] for representation rules.
 pub mod validate;
+pub use validate::{DefaultMapper, StampPolicy, Validate, ValidationMode, Validator};
 
 // ── Optional Arrow mapping (default-off `arrow` feature) ─────────────────────
 // The shared `LogicalType -> arrow-schema` converter. Kept in its own module
@@ -80,12 +81,27 @@ pub mod arrow_mapping;
 #[cfg(feature = "arrow")]
 pub use arrow_mapping::{
     to_arrow_field, to_arrow_field_with_custom, to_arrow_schema, to_arrow_schema_with_custom,
-    to_arrow_type, to_arrow_type_with_custom,
+    to_arrow_type, to_arrow_type_with_custom, to_sealed_arrow_schema,
+    to_sealed_arrow_schema_with_custom, CustomTypeMapper, MetadataMap, Stamped,
+    FIELD_METADATA_DESCRIPTION, META_SCHEMA_SEAL_FINGERPRINT, META_SCHEMA_SEAL_ID,
+    META_SCHEMA_SEAL_VERSION,
 };
 /// Re-exported so downstream crates can name `DataType`/`Field`/`Schema`
 /// without adding (and version-drifting) their own `arrow-schema` dependency.
 #[cfg(feature = "arrow")]
 pub use arrow_schema;
+
+// ── Optional Arrow batch mapping (`arrow-array` feature) ─────────────────────
+// `RecordBatch` validation/construction on top of the `arrow` converters, so
+// producers don't each reimplement named-column assembly and write-time
+// enforcement. See the module docs for semantics.
+#[cfg(feature = "arrow-array")]
+pub mod arrow_batch;
+
+/// Optional Parquet footer glue (`parquet` feature): stamp-aware
+/// `MetadataMap` for `FileMetaData` plus `seal_writer_properties`.
+#[cfg(feature = "parquet")]
+pub mod parquet_glue;
 
 // ── Logical types ────────────────────────────────────────────────────────────
 
@@ -451,6 +467,50 @@ impl TableSchema {
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
+
+    /// Compile a strict [`Validator`] for this spec (validates the spec
+    /// and caches the fingerprint once). Equivalent to
+    /// `Validator::strict(self)`; use `Validator::open(self)` for
+    /// reader-side open-world validation.
+    pub fn validator(&self) -> Result<Validator<'_>, SealError> {
+        Validator::strict(self)
+    }
+
+    /// Verify this compiled spec against a committed lockfile's JSON: the
+    /// bare-`TableSchema` `schemas/<id>.v<version>.json` form (keyless drift
+    /// locking, no signature). Fingerprint equality covers `id`, `version`,
+    /// and every column, since the canonical bytes include all of them.
+    /// Unparseable JSON is [`SealError::InvalidSchema`]; a fingerprint
+    /// mismatch is [`SealError::LockfileDrift`].
+    ///
+    /// ```no_run
+    /// let spec = schema_seal::TableSchema {
+    ///     id: "example".into(),
+    ///     version: "1".into(),
+    ///     description: None,
+    ///     order_significant: true,
+    ///     columns: vec![],
+    /// };
+    /// let lockfile_json = String::from_utf8(spec.canonical_bytes()).unwrap();
+    /// spec.verify_lockfile_json(&lockfile_json)
+    ///     .expect("compiled spec drifted from committed lockfile");
+    /// ```
+    pub fn verify_lockfile_json(&self, lockfile_json: &str) -> Result<(), SealError> {
+        let locked: TableSchema = serde_json::from_str(lockfile_json).map_err(|e| {
+            SealError::InvalidSchema(format!("corrupt lockfile for `{}`: {e}", self.id))
+        })?;
+        let compiled = self.fingerprint_hex();
+        let locked_fp = locked.fingerprint_hex();
+        if compiled != locked_fp {
+            return Err(SealError::LockfileDrift {
+                id: self.id.clone(),
+                version: self.version.clone(),
+                compiled,
+                locked: locked_fp,
+            });
+        }
+        Ok(())
+    }
 }
 
 // ── Unsigned metadata (never fingerprinted) ──────────────────────────────────
@@ -544,6 +604,15 @@ pub enum SealError {
         "pinned seal mismatch: expected `{expected}`, got `{got}` (stale or wrong version served?)"
     )]
     PinnedMismatch { expected: String, got: String },
+    #[error(
+        "lockfile drift for `{id}` v{version}: compiled fingerprint {compiled} != lockfile {locked}"
+    )]
+    LockfileDrift {
+        id: String,
+        version: String,
+        compiled: String,
+        locked: String,
+    },
     #[error("bad logical type: {0}")]
     BadType(String),
     #[error("bad sealed_at timestamp (want second-precision YYYY-MM-DDTHH:MM:SSZ, e.g. 2026-01-01T00:00:00Z): {0}")]
@@ -864,12 +933,12 @@ fn check_timestamp(sealed_at: &str) -> Result<(), SealError> {
         return Err(err());
     }
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => unreachable!(),
+    // `month` is range-checked to 1..=12 above, so the table index is exact.
+    const DAYS_IN_MONTH: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let max_day = if month == 2 && leap {
+        29
+    } else {
+        DAYS_IN_MONTH[(month - 1) as usize]
     };
     if day == 0 || day > max_day {
         return Err(err());
@@ -4670,5 +4739,67 @@ mod tests {
             Err(e) => panic!("symlinked keys.json must fail as TrustFile, got {e:?}"),
             Ok(_) => panic!("symlinked keys.json must fail"),
         }
+    }
+
+    #[test]
+    fn verify_lockfile_json_accepts_match_and_rejects_drift() {
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new("a", LogicalType::Utf8, false, "A.")],
+        };
+        let json = serde_json::to_string(&spec).unwrap();
+        spec.verify_lockfile_json(&json).unwrap();
+
+        let tampered = json.replace("\"A.\"", "\"B.\"");
+        assert!(
+            matches!(
+                spec.verify_lockfile_json(&tampered),
+                Err(SealError::LockfileDrift { .. })
+            ),
+            "drifted lockfile must be LockfileDrift"
+        );
+        assert!(
+            matches!(
+                spec.verify_lockfile_json("{not json"),
+                Err(SealError::InvalidSchema(_))
+            ),
+            "corrupt lockfile must be InvalidSchema"
+        );
+    }
+
+    #[test]
+    fn diff_nested_depth_guards_return_silently_past_max() {
+        // Past `MAX_NESTING_DEPTH` the nested diff returns without
+        // pushing leaf-level reasons: the structural defect pass in
+        // `diff` already reports the depth violation itself.
+        let over = MAX_NESTING_DEPTH + 1;
+        let mut breaking = Vec::new();
+        let list_old = LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        };
+        let list_new = LogicalType::List {
+            element: Box::new(LogicalType::Int64),
+        };
+        diff_nested_logical_types(&list_old, &list_new, "c", over, &mut breaking);
+        assert!(breaking.is_empty(), "{breaking:?}");
+        let table_old = LogicalType::Table {
+            fields: vec![ColumnSpec::new("x", LogicalType::Utf8, true, "X.")],
+        };
+        let table_new = LogicalType::Table {
+            fields: vec![ColumnSpec::new("x", LogicalType::Int64, true, "X.")],
+        };
+        diff_nested_logical_types(&table_old, &table_new, "c", over, &mut breaking);
+        assert!(breaking.is_empty(), "{breaking:?}");
+        diff_nested_fields(
+            &[ColumnSpec::new("x", LogicalType::Utf8, true, "X.")],
+            &[ColumnSpec::new("x", LogicalType::Int64, true, "X.")],
+            "c",
+            over,
+            &mut breaking,
+        );
+        assert!(breaking.is_empty(), "{breaking:?}");
     }
 }

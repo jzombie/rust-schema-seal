@@ -1,0 +1,11 @@
+{
+  "targets": [
+    {
+      "name": "agents",
+      "out": "AGENTS.md",
+      "values": ".oxdock/template/agents/values.json",
+      "template": ".oxdock/template/agents/AGENTS.md.tmpl",
+      "fragments": {}
+    }
+  ]
+}

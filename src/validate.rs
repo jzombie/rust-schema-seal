@@ -23,14 +23,24 @@
 //!   column-level property, not an element-level one).
 //!
 //! Directional split ([`ValidationMode`]): readers use
-//! [`validate_json_against_schema`] ([`ValidationMode::Open`], unknown keys
-//! ignored so old binaries keep parsing newer artifacts); writers and
-//! struct-conformance tests use [`validate_json_against_schema_strict`]
+//! [`Validator::open`] ([`ValidationMode::Open`], unknown keys ignored so
+//! old binaries keep parsing newer artifacts); writers and
+//! struct-conformance tests use [`Validator::strict`]
 //! ([`ValidationMode::Strict`], undeclared keys fail, so adding a struct
 //! field without updating the [`TableSchema`] fails immediately). Both
-//! modes share one single-pass walker - strict adds an `O(1)` matched-key
+//! modes share one single-pass walker; strict adds an `O(1)` matched-key
 //! count per object, with the linear extra-key search running only on the
 //! cold error path.
+//!
+//! The same [`Validator`] validates every format through the [`Validate`]
+//! trait (JSON values here, Arrow schemas/batches under the `arrow` /
+//! `arrow-array` features), with the mode, stamp policy
+//! ([`StampPolicy`]), and custom-type mapper carried as data instead of
+//! function-name suffixes. JSON validation above is structural wire
+//! checking (decimals, temporals, and binaries travel as strings/numbers
+//! and are not format-checked); Arrow validation is exact physical-type
+//! checking. That boundary is intentional: JSON has no native
+//! decimal/timestamp/binary types to check against.
 //!
 //! Recursion depth is capped at [`MAX_NESTING_DEPTH`]: `List` and `Table`
 //! levels each count as one unit, matching the seal-time validation bound,
@@ -43,8 +53,11 @@
 //! [`ValidationMode`]: crate::validate::ValidationMode
 //! [`ValidationMode::Open`]: crate::validate::ValidationMode::Open
 //! [`ValidationMode::Strict`]: crate::validate::ValidationMode::Strict
-//! [`validate_json_against_schema`]: crate::validate::validate_json_against_schema
-//! [`validate_json_against_schema_strict`]: crate::validate::validate_json_against_schema_strict
+//! [`Validator`]: crate::validate::Validator
+//! [`Validator::open`]: crate::validate::Validator::open
+//! [`Validator::strict`]: crate::validate::Validator::strict
+//! [`Validate`]: crate::validate::Validate
+//! [`StampPolicy`]: crate::validate::StampPolicy
 
 use crate::{ColumnSpec, LogicalType, TableSchema};
 
@@ -65,9 +78,9 @@ impl std::error::Error for ValidationFailure {}
 
 /// Directional validation mode: the read/write split every consumer needs.
 ///
-/// * [`ValidationMode::Open`] - readers ignore unknown keys, so old
+/// * [`ValidationMode::Open`]: readers ignore unknown keys, so old
 ///   binaries keep parsing newer artifacts and unmigrated logs.
-/// * [`ValidationMode::Strict`] - writers and struct-conformance tests
+/// * [`ValidationMode::Strict`]: writers and struct-conformance tests
 ///   reject undeclared keys, so adding a struct field without updating
 ///   the [`TableSchema`] fails immediately.
 ///
@@ -80,44 +93,186 @@ pub enum ValidationMode {
     Strict,
 }
 
-/// Validate a runtime JSON value against a spec (open-world: extra object
-/// fields allowed - forward-compatible readers ignore what they don't know).
-pub fn validate_json_against_schema(
-    spec: &TableSchema,
-    value: &serde_json::Value,
-) -> Result<(), ValidationFailure> {
-    validate_with_mode(spec, value, ValidationMode::Open)
+/// How the `schema_seal.*` stamp (schema `id` / `version` / `fingerprint`
+/// metadata) is treated when validating Arrow schemas and batches. JSON
+/// targets carry no stamp and ignore this policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampPolicy {
+    /// Require the stamp to be present and match the spec.
+    Required,
+    /// Allow a wholly unstamped external schema (for example a Parquet
+    /// file written without the stamp), but a stamped one must carry
+    /// all three `schema_seal.*` keys matching the spec: partial or
+    /// stripped stamps fail.
+    Optional,
+    /// Ignore schema metadata entirely; check names/types/nullability
+    /// only. Replaces ad-hoc field-shape comparisons for containers
+    /// whose readers drop top-level schema metadata.
+    Ignore,
 }
 
-/// Validate a runtime JSON value against a spec (closed-world: any JSON
-/// object key not declared in the spec fails, recursed through nested
-/// `Table`s and `List`s of tables).
+/// Default [`Validator`] mapper slot: no `Custom` mapping, so custom
+/// scalars use the documented default `Utf8` physical storage. Under the
+/// `arrow` feature it implements `CustomTypeMapper` that way.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultMapper;
+
+/// Validate `target` against a compiled [`Validator`]. Implemented for
+/// every format that can be checked against a [`TableSchema`]: JSON
+/// values (core), Arrow schemas and record batches (`arrow` /
+/// `arrow-array`), and `Stamped` wrappers pairing a target with an
+/// external metadata source (for example a Parquet footer).
+pub trait Validate<T: ?Sized> {
+    fn validate(&self, target: &T) -> Result<(), ValidationFailure>;
+}
+
+/// Compiled, reusable contract validator for one [`TableSchema`].
 ///
-/// Write paths and `#[derive(Serialize)]` struct-conformance tests call
-/// this, never the open-world validator directly.
-pub fn validate_json_against_schema_strict(
-    spec: &TableSchema,
-    value: &serde_json::Value,
-) -> Result<(), ValidationFailure> {
-    validate_with_mode(spec, value, ValidationMode::Strict)
-}
-
-/// Validate a runtime JSON value against a spec with an explicit
-/// [`ValidationMode`]: [`ValidationMode::Open`] behaves like
-/// [`validate_json_against_schema`], [`ValidationMode::Strict`] behaves like
-/// [`validate_json_against_schema_strict`]. This is the sole public
-/// top-level mode-parameterized entry point (matching
-/// [`validate_column_with_mode`] and [`validate_logical_type_with_mode`]).
-pub fn validate_json_against_schema_with_mode(
-    spec: &TableSchema,
-    value: &serde_json::Value,
+/// Construction validates the spec once (clean id/version/column names,
+/// per-level uniqueness, custom names, decimal bounds, nesting depth,
+/// the same checks `SealedFile::seal` applies) and caches
+/// `fingerprint_hex`, so per-call validation pays no SHA-256 and there
+/// is no caller-supplied fingerprint string to keep in sync. Build one
+/// at startup (or in test setup) and reuse it for every row, schema,
+/// and batch:
+///
+/// ```no_run
+/// # use schema_seal::{TableSchema, Validator};
+/// # fn demo(spec: &TableSchema) -> Result<(), Box<dyn std::error::Error>> {
+/// let strict = Validator::strict(spec)?;
+/// let open = Validator::open(spec)?.with_stamp(schema_seal::StampPolicy::Optional);
+/// # let _ = (strict, open);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The generic `M` is the custom-type mapper slot (see
+/// `CustomTypeMapper` under the `arrow` feature); JSON validation
+/// ignores it.
+pub struct Validator<'a, M = DefaultMapper> {
+    spec: &'a TableSchema,
+    fingerprint: String,
     mode: ValidationMode,
-) -> Result<(), ValidationFailure> {
-    validate_with_mode(spec, value, mode)
+    stamp: StampPolicy,
+    // Read only by the Arrow `Validate` impls (`arrow` feature); in core
+    // builds JSON validation ignores it, but the slot must exist so
+    // `with_custom_mapper` has the same shape in every feature set.
+    #[cfg_attr(not(feature = "arrow"), allow(dead_code))]
+    mapper: M,
 }
 
-/// Top-level walker shared by the mode-parameterized entry point above and
-/// the open/strict wrappers below.
+impl<M> std::fmt::Debug for Validator<'_, M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Validator")
+            .field("spec", &self.spec.id)
+            .field("fingerprint", &self.fingerprint)
+            .field("mode", &self.mode)
+            .field("stamp", &self.stamp)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Validator<'a, DefaultMapper> {
+    /// Closed-world validator: exact column set (and order, when the
+    /// spec is order-significant), undeclared fields/columns fail.
+    pub fn strict(spec: &'a TableSchema) -> Result<Self, crate::SealError> {
+        Self::with_mode(spec, ValidationMode::Strict)
+    }
+
+    /// Open-world reader validator: tolerates extra fields/columns
+    /// (newer writer) and missing nullable fields/columns (older
+    /// writer), matching backward-transitive evolution.
+    pub fn open(spec: &'a TableSchema) -> Result<Self, crate::SealError> {
+        Self::with_mode(spec, ValidationMode::Open)
+    }
+
+    fn with_mode(spec: &'a TableSchema, mode: ValidationMode) -> Result<Self, crate::SealError> {
+        crate::validate_schema(spec)?;
+        Ok(Self {
+            spec,
+            fingerprint: spec.fingerprint_hex(),
+            mode,
+            stamp: StampPolicy::Required,
+            mapper: DefaultMapper,
+        })
+    }
+}
+
+impl<'a, M> Validator<'a, M> {
+    /// Override how the `schema_seal.*` Arrow stamp is treated.
+    pub fn with_stamp(mut self, stamp: StampPolicy) -> Self {
+        self.stamp = stamp;
+        self
+    }
+
+    /// Swap in a custom-type mapper (for example a closure mapping
+    /// `Custom` scalars to physical Arrow types). The cached
+    /// fingerprint and mode carry over.
+    pub fn with_custom_mapper<U>(self, mapper: U) -> Validator<'a, U> {
+        Validator {
+            spec: self.spec,
+            fingerprint: self.fingerprint,
+            mode: self.mode,
+            stamp: self.stamp,
+            mapper,
+        }
+    }
+
+    /// The spec this validator was compiled from.
+    pub fn spec(&self) -> &'a TableSchema {
+        self.spec
+    }
+
+    /// `SHA-256` fingerprint (hex) of the spec, computed once at
+    /// construction.
+    pub fn fingerprint_hex(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// The validation mode this validator was constructed with.
+    pub fn mode(&self) -> ValidationMode {
+        self.mode
+    }
+
+    /// The stamp policy in effect for Arrow targets.
+    pub fn stamp_policy(&self) -> StampPolicy {
+        self.stamp
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn mapper(&self) -> &M {
+        &self.mapper
+    }
+
+    /// Serialize-and-validate a Rust struct closed-world: the sample is
+    /// serialized to a JSON value and checked in
+    /// [`ValidationMode::Strict`] regardless of this validator's mode,
+    /// so adding a struct field without updating the spec fails. This
+    /// is the struct-conformance entry point the strict free functions
+    /// used to serve.
+    pub fn validate_struct<T: serde::Serialize>(
+        &self,
+        sample: &T,
+    ) -> Result<(), ValidationFailure> {
+        let value = serde_json::to_value(sample).map_err(|e| ValidationFailure {
+            path: self.spec.id.clone(),
+            message: format!("serialize {} sample: {e}", self.spec.id),
+        })?;
+        validate_prevalidated(self.spec, &value, ValidationMode::Strict)
+    }
+}
+
+impl<M> Validate<serde_json::Value> for Validator<'_, M> {
+    fn validate(&self, target: &serde_json::Value) -> Result<(), ValidationFailure> {
+        validate_prevalidated(self.spec, target, self.mode)
+    }
+}
+
+/// Validating entry point retained for tests that exercise the schema
+/// gates on bare specs/types: re-runs the uniqueness and depth checks
+/// `Validator` construction already enforced, then delegates to the
+/// pre-validated walker.
+#[cfg(test)]
 fn validate_with_mode(
     spec: &TableSchema,
     value: &serde_json::Value,
@@ -127,6 +282,24 @@ fn validate_with_mode(
     // trusted: duplicates would let one JSON key satisfy two loop
     // iterations and mask an undeclared key in strict mode.
     check_unique_columns(&spec.id, &spec.columns)?;
+    for col in &spec.columns {
+        check_schema_depth(&format!("{}.{}", spec.id, col.name), &col.logical_type)?;
+    }
+    validate_prevalidated(spec, value, mode)
+}
+
+/// Top-level JSON walker backing the `Validate<Value>` impl and
+/// `validate_struct` (strict), for specs already validated once at
+/// `Validator` construction (`crate::validate_schema`: per-level column
+/// uniqueness and the `MAX_NESTING_DEPTH` cap). Those invariants are
+/// what make the strict `matched_keys < obj.len()` check and the
+/// per-value depth guards below sound, so the hot path re-runs neither
+/// the uniqueness scan nor the schema-depth walk.
+fn validate_prevalidated(
+    spec: &TableSchema,
+    value: &serde_json::Value,
+    mode: ValidationMode,
+) -> Result<(), ValidationFailure> {
     // Deterministic in both modes: non-objects fail here, never silently.
     let obj = value.as_object().ok_or_else(|| ValidationFailure {
         path: spec.id.clone(),
@@ -134,12 +307,6 @@ fn validate_with_mode(
     })?;
     let mut matched_keys = 0usize;
     for col in &spec.columns {
-        // Schema-depth gate runs once per top-level column over the type
-        // alone (iterative, capped): over-deep schemas fail even when the
-        // value (`[]`, omitted nullable fields) would never recurse there.
-        // Call the `_depth` worker directly: `validate_column` would repeat
-        // the same schema walk.
-        check_schema_depth(&format!("{}.{}", spec.id, col.name), &col.logical_type)?;
         let slot = obj.get(&col.name);
         if slot.is_some() {
             matched_keys += 1;
@@ -163,40 +330,7 @@ fn validate_with_mode(
     Ok(())
 }
 
-/// Nullability preamble + dispatch shared by top-level and nested columns
-/// (open-world).
-pub fn validate_column(
-    spec_id: &str,
-    col: &ColumnSpec,
-    slot: Option<&serde_json::Value>,
-) -> Result<(), ValidationFailure> {
-    validate_column_with_mode(spec_id, col, slot, ValidationMode::Open)
-}
-
-/// Nullability preamble + dispatch shared by top-level and nested columns
-/// (closed-world: undeclared keys fail).
-pub fn validate_column_strict(
-    spec_id: &str,
-    col: &ColumnSpec,
-    slot: Option<&serde_json::Value>,
-) -> Result<(), ValidationFailure> {
-    validate_column_with_mode(spec_id, col, slot, ValidationMode::Strict)
-}
-
-/// Nullability preamble + dispatch with an explicit [`ValidationMode`].
-/// Public so [`ValidationMode`] is usable by callers; wraps the depth
-/// worker at `depth = 0` after the one-time `check_schema_depth` gate.
-pub fn validate_column_with_mode(
-    spec_id: &str,
-    col: &ColumnSpec,
-    slot: Option<&serde_json::Value>,
-    mode: ValidationMode,
-) -> Result<(), ValidationFailure> {
-    let ctx = format!("{spec_id}.{}", col.name);
-    check_schema_depth(&ctx, &col.logical_type)?;
-    validate_column_with_mode_depth(spec_id, col, slot, mode, 0)
-}
-
+/// Nullability preamble + dispatch shared by top-level and nested columns.
 fn validate_column_with_mode_depth(
     spec_id: &str,
     col: &ColumnSpec,
@@ -226,43 +360,12 @@ fn validate_column_with_mode_depth(
     validate_logical_type_with_mode_depth(&ctx, &col.logical_type, v, mode, depth)
 }
 
-/// JSON-type check for one scalar or nested table value (open-world).
-/// Non-null; nullability is handled by [`validate_column`].
-pub fn validate_logical_type(
-    ctx: &str,
-    lt: &LogicalType,
-    v: &serde_json::Value,
-) -> Result<(), ValidationFailure> {
-    validate_logical_type_with_mode(ctx, lt, v, ValidationMode::Open)
-}
-
-/// JSON-type check for one scalar or nested table value (closed-world).
-/// Non-null; nullability is handled by [`validate_column_strict`].
-pub fn validate_logical_type_strict(
-    ctx: &str,
-    lt: &LogicalType,
-    v: &serde_json::Value,
-) -> Result<(), ValidationFailure> {
-    validate_logical_type_with_mode(ctx, lt, v, ValidationMode::Strict)
-}
-
-/// JSON-type check with an explicit [`ValidationMode`]. Public so
-/// [`ValidationMode`] is usable by callers; wraps the depth worker at
-/// `depth = 0` after the one-time `check_schema_depth` gate.
-pub fn validate_logical_type_with_mode(
-    ctx: &str,
-    lt: &LogicalType,
-    v: &serde_json::Value,
-    mode: ValidationMode,
-) -> Result<(), ValidationFailure> {
-    check_schema_depth(ctx, lt)?;
-    validate_logical_type_with_mode_depth(ctx, lt, v, mode, 0)
-}
-
 /// Per-level column-name uniqueness gate: strict mode trusts
 /// `matched_keys < obj.len()`, which holds only when names are pairwise
-/// distinct. Runs once per validation entry point (O(schema)); the hot
-/// per-value walk never re-checks.
+/// distinct. Production specs get this from `crate::validate_schema` at
+/// `Validator` construction; retained under `cfg(test)` for the test
+/// shims that validate bare specs/types without a compiled `Validator`.
+#[cfg(test)]
 fn check_unique_columns(ctx: &str, cols: &[ColumnSpec]) -> Result<(), ValidationFailure> {
     if cols.len() <= 32 {
         for (i, a) in cols.iter().enumerate() {
@@ -293,9 +396,11 @@ fn check_unique_columns(ctx: &str, cols: &[ColumnSpec]) -> Result<(), Validation
 /// layers, zero recursive frames. Returns `Err` the moment nesting
 /// exceeds [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH), so a 50,000-deep
 /// adversarial schema fails in bounded steps instead of overflowing the
-/// thread stack. Runs once per public entry point over the type alone —
-/// never per value node or array element — keeping depth validation
-/// O(schema) instead of O(data x schema).
+/// thread stack. Production specs get this from `crate::validate_schema`
+/// at `Validator` construction (the per-value walker keeps its own
+/// depth guards); retained under `cfg(test)` for the test shims that
+/// validate bare types without a compiled `Validator`.
+#[cfg(test)]
 fn check_schema_depth(ctx: &str, lt: &LogicalType) -> Result<(), ValidationFailure> {
     let mut stack: Vec<(&LogicalType, usize)> = vec![(lt, 0)];
     while let Some((node, depth)) = stack.pop() {
@@ -377,6 +482,8 @@ fn check_schema_depth(ctx: &str, lt: &LogicalType) -> Result<(), ValidationFailu
     Ok(())
 }
 
+/// JSON-type check for one scalar or nested table value (non-null;
+/// nullability is handled by the column preamble).
 fn validate_logical_type_with_mode_depth(
     ctx: &str,
     lt: &LogicalType,
@@ -614,6 +721,89 @@ mod tests {
         }
     }
 
+    // Test-local shims over the unified Validator/depth workers so the
+    // assertions below keep their original call shapes.
+    fn validate_json_against_schema(
+        spec: &TableSchema,
+        v: &serde_json::Value,
+    ) -> Result<(), ValidationFailure> {
+        Validator::open(spec).expect("valid spec").validate(v)
+    }
+
+    fn validate_json_against_schema_strict(
+        spec: &TableSchema,
+        v: &serde_json::Value,
+    ) -> Result<(), ValidationFailure> {
+        Validator::strict(spec).expect("valid spec").validate(v)
+    }
+
+    fn validate_json_against_schema_with_mode(
+        spec: &TableSchema,
+        v: &serde_json::Value,
+        mode: ValidationMode,
+    ) -> Result<(), ValidationFailure> {
+        match mode {
+            ValidationMode::Open => validate_json_against_schema(spec, v),
+            ValidationMode::Strict => validate_json_against_schema_strict(spec, v),
+        }
+    }
+
+    fn validate_column(
+        spec_id: &str,
+        col: &ColumnSpec,
+        slot: Option<&serde_json::Value>,
+    ) -> Result<(), ValidationFailure> {
+        check_schema_depth(&format!("{spec_id}.{}", col.name), &col.logical_type)?;
+        validate_column_with_mode_depth(spec_id, col, slot, ValidationMode::Open, 0)
+    }
+
+    fn validate_column_strict(
+        spec_id: &str,
+        col: &ColumnSpec,
+        slot: Option<&serde_json::Value>,
+    ) -> Result<(), ValidationFailure> {
+        check_schema_depth(&format!("{spec_id}.{}", col.name), &col.logical_type)?;
+        validate_column_with_mode_depth(spec_id, col, slot, ValidationMode::Strict, 0)
+    }
+
+    fn validate_column_with_mode(
+        spec_id: &str,
+        col: &ColumnSpec,
+        slot: Option<&serde_json::Value>,
+        mode: ValidationMode,
+    ) -> Result<(), ValidationFailure> {
+        check_schema_depth(&format!("{spec_id}.{}", col.name), &col.logical_type)?;
+        validate_column_with_mode_depth(spec_id, col, slot, mode, 0)
+    }
+
+    fn validate_logical_type(
+        ctx: &str,
+        lt: &LogicalType,
+        v: &serde_json::Value,
+    ) -> Result<(), ValidationFailure> {
+        check_schema_depth(ctx, lt)?;
+        validate_logical_type_with_mode_depth(ctx, lt, v, ValidationMode::Open, 0)
+    }
+
+    fn validate_logical_type_strict(
+        ctx: &str,
+        lt: &LogicalType,
+        v: &serde_json::Value,
+    ) -> Result<(), ValidationFailure> {
+        check_schema_depth(ctx, lt)?;
+        validate_logical_type_with_mode_depth(ctx, lt, v, ValidationMode::Strict, 0)
+    }
+
+    fn validate_logical_type_with_mode(
+        ctx: &str,
+        lt: &LogicalType,
+        v: &serde_json::Value,
+        mode: ValidationMode,
+    ) -> Result<(), ValidationFailure> {
+        check_schema_depth(ctx, lt)?;
+        validate_logical_type_with_mode_depth(ctx, lt, v, mode, 0)
+    }
+
     #[test]
     fn valid_value_passes() {
         let v = serde_json::json!({
@@ -688,9 +878,9 @@ mod tests {
         for _ in 0..20 {
             inner = serde_json::json!({"n": inner});
         }
-        let v = serde_json::json!({"c": inner});
-        let err = validate_json_against_schema(&spec, &v).expect_err("over-deep must fail");
-        assert!(err.message.contains("exceeds max"), "{err}");
+        let _v = serde_json::json!({"c": inner});
+        let err = Validator::open(&spec).expect_err("over-deep spec must fail construction");
+        assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 
     #[test]
@@ -710,9 +900,8 @@ mod tests {
             order_significant: true,
             columns: vec![col("c", lt, false)],
         };
-        let err = validate_json_against_schema(&spec, &serde_json::json!({"c": []}))
-            .expect_err("depth-17 empty list must fail");
-        assert!(err.message.contains("exceeds max"), "{err}");
+        let err = Validator::open(&spec).expect_err("depth-17 list spec must fail construction");
+        assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 
     #[test]
@@ -1022,13 +1211,13 @@ mod tests {
         // undeclared keys through the `HashSet` path.
         let mut dup = big.clone();
         dup.columns[39].name = dup.columns[0].name.clone();
-        let err = validate_json_against_schema_strict(&dup, &value)
-            .expect_err("large duplicate schema must fail");
-        assert!(err.message.contains("duplicate"), "{err}");
+        let err =
+            Validator::strict(&dup).expect_err("large duplicate schema must fail construction");
+        assert!(err.to_string().contains("duplicate"), "{err}");
     }
 
     #[test]
-    fn with_mode_entry_points_are_public_and_consistent() {
+    fn validator_modes_are_consistent() {
         let clean = serde_json::json!({
             "id": "a", "n": 3, "flag": true, "small": -5, "sub": {"x": "y"},
         });
@@ -1082,13 +1271,10 @@ mod tests {
                 col("a", LogicalType::Utf8, false),
             ],
         };
-        let masked = serde_json::json!({"a": "x", "sneaky": 1});
-        let err = validate_json_against_schema_strict(&dup, &masked)
-            .expect_err("duplicate columns must fail, never mask undeclared keys");
-        assert!(err.message.contains("duplicate"), "{err}");
-        assert!(
-            validate_json_against_schema_with_mode(&dup, &masked, ValidationMode::Strict).is_err()
-        );
+        let err = Validator::strict(&dup)
+            .expect_err("duplicate columns must fail construction, never mask undeclared keys");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(Validator::open(&dup).is_err());
         // Nested duplicate field names fail through the strict table path.
         let nested_dup = LogicalType::Table {
             fields: vec![
@@ -1107,5 +1293,53 @@ mod tests {
             ValidationMode::Strict
         )
         .is_err());
+    }
+
+    #[test]
+    fn schema_gates_cover_hashset_uniqueness_and_depth_branches() {
+        // The `>32` HashSet path in `check_unique_columns`: unique set
+        // passes whole-loop, a buried duplicate fails inside the loop.
+        let cols: Vec<ColumnSpec> = (0..40)
+            .map(|i| col(&format!("c{i:02}"), LogicalType::Utf8, false))
+            .collect();
+        check_unique_columns("big", &cols).unwrap();
+        let mut dup = cols.clone();
+        dup[39].name = dup[0].name.clone();
+        let err = check_unique_columns("big", &dup).expect_err("buried duplicate must fail");
+        assert!(err.message.contains("duplicate column name `c00`"), "{err}");
+
+        // `check_schema_depth` over-depth guards for both containers, so
+        // the bare-type shims reject before the value walker runs.
+        let mut deep_list = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep_list = LogicalType::List {
+                element: Box::new(deep_list),
+            };
+        }
+        let err = check_schema_depth("t", &deep_list).expect_err("depth-17 list must fail");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        let mut deep_table = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep_table = LogicalType::Table {
+                fields: vec![col("x", deep_table, false)],
+            };
+        }
+        let err = check_schema_depth("t", &deep_table).expect_err("depth-17 table must fail");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        // Shallow containers pass the gate.
+        check_schema_depth(
+            "t",
+            &LogicalType::List {
+                element: Box::new(LogicalType::Utf8),
+            },
+        )
+        .unwrap();
+        check_schema_depth(
+            "t",
+            &LogicalType::Table {
+                fields: vec![col("x", LogicalType::Utf8, false)],
+            },
+        )
+        .unwrap();
     }
 }

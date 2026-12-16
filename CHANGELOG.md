@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Arrow runtime contract enforcement (`arrow` feature):
+  `to_sealed_arrow_schema` / `to_sealed_arrow_schema_with_custom` (base
+  fields + `description` field metadata + `schema_seal.id` / `.version` /
+  `.fingerprint` top-level stamp; `to_arrow_schema` unchanged),
+  `validate_arrow_schema` / `validate_arrow_schema_with_fingerprint`, and
+  the `META_SCHEMA_SEAL_*` / `FIELD_METADATA_DESCRIPTION` key constants.
+- `arrow-array` feature: `validate_record_batch` /
+  `validate_record_batch_with_fingerprint` (schema + null counts) and
+  `build_record_batch` / `build_record_batch_with_fingerprint`
+  (named-column assembly against a spec; build validates the supplied
+  Arrow schema against the spec and, for unordered specs, binds arrays
+  in Arrow schema field order).
+- `TableSchema::verify_lockfile_json` for keyless startup lockfile checks,
+  with `SealError::LockfileDrift` / `SealError::InvalidSchema` failures.
+- Breaking (crate-minor for 0.x): `SealError` gains the `LockfileDrift`
+  variant, so downstream exhaustive matches on `SealError` must add an arm.
+
 ## [0.2.1] - 2026-12-15
 
 ### Added

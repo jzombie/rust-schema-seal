@@ -1,6 +1,6 @@
 [package]
 name = "schema-seal"
-version = "0.2.1"
+version = "0.3.0"
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
 edition = "2021"
 rust-version = "1.88"
@@ -28,12 +28,17 @@ default = []
 # Default-off so the core stays `arrow-rs`-free and lockfiles stay stable
 # across `arrow-rs` upgrades. Enable with `--features arrow`.
 arrow = ["dep:arrow-schema"]
+# `RecordBatch` validation/construction (`src/arrow_batch.rs`); implies
+# `arrow`. Separate opt-in because `arrow-array` is much heavier than
+# `arrow-schema` alone: schema-only Arrow consumers stay on `arrow`.
+arrow-array = ["arrow", "dep:arrow-array"]
 # Standalone `schema-seal` CLI (`keygen`, `seal`, `verify`, ...). The library
 # itself never needs an RNG or an arg parser; only the binary does
 # (`keygen` needs randomness, every subcommand needs `clap`).
 cli = ["dep:rand", "dep:clap"]
 
 [dependencies]
+arrow-array = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }
 base64 = "0.23"
 clap = { version = "4", features = ["derive"], optional = true }

@@ -348,51 +348,6 @@ let _ = std::fs::remove_dir_all(&dir);
 # }
 ```
 
-Signed lockfiles work the same way in tests: `mint_lock` cuts or
-re-cuts a sealed file, and `check_lock` verifies it against the
-code-derived spec on normal runs:
-
-```rust
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-use schema_seal::testing::{check_lock, mint_lock};
-use schema_seal::{ColumnSpec, LogicalType, SigningKey, TableSchema};
-
-let sk = SigningKey::from_bytes(&[7u8; 32]);
-let spec = TableSchema {
-    id: "demo".into(),
-    version: "1".into(),
-    description: None,
-    order_significant: true,
-    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
-};
-let dir = std::env::temp_dir().join(format!(
-    "schema-seal-readme-checklock-{}",
-    std::process::id()
-));
-let path = dir.join("demo.v1.sealed.json");
-
-let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
-minted.verify(&sk.verifying_key())?;
-check_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
-
-// Re-cut in place after a compatible spec bump: `mint_lock` seals the
-// next version over the existing file.
-let mut v2 = spec.clone();
-v2.version = "2".into();
-v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
-let reminted = mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
-reminted.verify(&sk.verifying_key())?;
-check_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
-
-let mut drifted = spec.clone();
-drifted.columns.clear();
-assert!(check_lock(&path, &drifted, &sk, "2026-01-01T00:00:00Z").is_err());
-
-let _ = std::fs::remove_dir_all(&dir);
-# Ok(())
-# }
-```
-
 ## Signing and trust stores (optional)
 
 ### Sealing with a raw key: seal, verify, pin, persist
@@ -515,6 +470,51 @@ assert!(matches!(
     Err(SealError::BreakingChange(_))
 ));
 
+# Ok(())
+# }
+```
+
+Signed lockfiles use the same test helpers: `mint_lock` cuts or
+re-cuts a sealed file, and `check_lock` verifies it against the
+code-derived spec on normal runs:
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use schema_seal::testing::{check_lock, mint_lock};
+use schema_seal::{ColumnSpec, LogicalType, SigningKey, TableSchema};
+
+let sk = SigningKey::from_bytes(&[7u8; 32]);
+let spec = TableSchema {
+    id: "demo".into(),
+    version: "1".into(),
+    description: None,
+    order_significant: true,
+    columns: vec![ColumnSpec::new("id", LogicalType::Utf8, false, "Row id.")],
+};
+let dir = std::env::temp_dir().join(format!(
+    "schema-seal-readme-checklock-{}",
+    std::process::id()
+));
+let path = dir.join("demo.v1.sealed.json");
+
+let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
+minted.verify(&sk.verifying_key())?;
+check_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
+
+// Re-cut in place after a compatible spec bump: `mint_lock` seals the
+// next version over the existing file.
+let mut v2 = spec.clone();
+v2.version = "2".into();
+v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
+let reminted = mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
+reminted.verify(&sk.verifying_key())?;
+check_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
+
+let mut drifted = spec.clone();
+drifted.columns.clear();
+assert!(check_lock(&path, &drifted, &sk, "2026-01-01T00:00:00Z").is_err());
+
+let _ = std::fs::remove_dir_all(&dir);
 # Ok(())
 # }
 ```

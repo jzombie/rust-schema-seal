@@ -164,7 +164,7 @@ fn seal(sk: &SigningKey, id: &str, version: &str, sealed_at: &str) -> SealedFile
 
 #[test]
 fn verify_chain_rejects_empty_id_change_and_stale_timestamp() {
-    let sk = SigningKey::generate(&mut rand::rng());
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
     let vk = sk.verifying_key();
 
     let err = verify_chain(&[], &vk).unwrap_err();

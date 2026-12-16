@@ -117,16 +117,26 @@ which are minor-bump only.
 
 `cargo xtask` requires the precompiled `oxdock-render` binary on
 `PATH`, or `OXDOCK_RENDER=/path/to/oxdock-render` pointing at it.
-The pinned release tag and tarball SHA-256 are oxdock-render
-global values in `.oxdock/template/_global/render-pin.json`
-(merged into `$global` via `render.json`, alongside xtask's
-generated version trio in `values.json`), so
+The pinned renderer release is a set of oxdock-render global
+values in `.oxdock/template/_global/render-pin.json` (merged into
+`$global` via `render.json`, alongside xtask's generated version
+trio in `values.json`): the release tag
+(`$global.oxdock_render_version`), the upstream setup action's
+immutable commit SHA for that tag
+(`$global.oxdock_render_action_sha`), and the extracted binary's
+SHA-256 (`$global.oxdock_render_bin_sha256`).
 `.github/workflows/svg-freshness.yml` - itself a rendered target
-from `.oxdock/template/github-actions/` - embeds them as
-`$global.oxdock_render_version` / `$global.oxdock_render_sha256` literals at
-render time; bump the renderer by editing `render-pin.json`
-only, then `cargo xtask`. Without the binary the render step
-fails closed with install instructions. It is not a Cargo
+from `.oxdock/template/github-actions/` - renders all three: the
+`jzombie/rust-oxdock` action ref is the commit SHA (tag in the
+trailing comment, matching the other SHA-pinned actions), its
+`version` input is the tag (with `product: oxdock-render`), and a
+verify step checks the installed binary against the checked-in
+digest before `cargo xtask` runs, so a replaced release asset fails
+closed. Bump the renderer by editing `render-pin.json` only
+(tag + action commit for that tag + binary digest of its extracted
+`oxdock-render`), then `cargo xtask`.
+Without the binary the render step fails closed with install
+instructions. It is not a Cargo
 dependency, so `cargo test`/`clippy` never need it.
 
 ```sh

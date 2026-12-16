@@ -14,11 +14,14 @@
 //!    `oxdock-render` binary. It is deliberately not a crate
 //!    dependency: xtask looks it up on `PATH` (override with
 //!    `OXDOCK_RENDER=/path/to/oxdock-render`), so the workspace lock
-//!    stays free of the renderer tree. The pinned release and its
-//!    tarball digest are ordinary oxdock-render global values in
+//!    stays free of the renderer tree. The pinned release - tag,
+//!    setup-action commit SHA, and extracted-binary SHA-256 - is a
+//!    set of ordinary oxdock-render global values in
 //!    `.oxdock/template/_global/render-pin.json` (merged via
-//!    `render.json`): the rendered CI workflow embeds them as
-//!    literals, and xtask's missing-binary hint reads the same file.
+//!    `render.json`): the rendered CI workflow pins the upstream
+//!    setup action by commit and verifies the installed binary
+//!    against the digest, and xtask's missing-binary hint reads the
+//!    same file for the tag.
 //!    Locally,
 //!    install the same prebuilt binary from
 //!    <https://github.com/jzombie/rust-oxdock/releases>.
@@ -190,15 +193,18 @@ mod tests {
 
     #[test]
     fn reads_string_values_from_pin_json() {
-        let contents =
-            "{\n  \"oxdock_render_version\": \"v9.9.9-test\",\n  \"oxdock_render_sha256\": \"deadbeef\"\n}\n";
+        let contents = "{\n  \"oxdock_render_version\": \"v9.9.9-test\",\n  \"oxdock_render_action_sha\": \"82ba28420b08621a95292dbf6cb716f197f25ed5\",\n  \"oxdock_render_bin_sha256\": \"6b53b0ed0e289459ae361e7430a388d5fda40660e25fa3787cdf9a016291ac06\"\n}\n";
         assert_eq!(
             json_string_value(contents, "oxdock_render_version").as_deref(),
             Some("v9.9.9-test")
         );
         assert_eq!(
-            json_string_value(contents, "oxdock_render_sha256").as_deref(),
-            Some("deadbeef")
+            json_string_value(contents, "oxdock_render_action_sha").as_deref(),
+            Some("82ba28420b08621a95292dbf6cb716f197f25ed5")
+        );
+        assert_eq!(
+            json_string_value(contents, "oxdock_render_bin_sha256").as_deref(),
+            Some("6b53b0ed0e289459ae361e7430a388d5fda40660e25fa3787cdf9a016291ac06")
         );
         assert_eq!(json_string_value(contents, "absent"), None);
         assert_eq!(json_string_value("", "oxdock_render_version"), None);

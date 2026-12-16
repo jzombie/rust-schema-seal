@@ -30,26 +30,26 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: generated-assets
-      # Precompiled oxdock-render. The version + tarball SHA-256
-      # below are rendered from the global values in
-      # .oxdock/template/_global/render-pin.json by `cargo xtask`;
-      # do not edit by hand - edit that file instead.
-      # The digest is checked in, not fetched from the mutable
-      # release tag, so a replaced asset fails. xtask invokes the
-      # binary from PATH; it is not a Cargo dependency.
-      - name: Install precompiled oxdock-render
+      # Precompiled oxdock-render via the upstream setup action.
+      # The action ref is pinned to the immutable commit SHA for the
+      # release tag, and the installed binary's SHA-256 is checked in
+      # alongside it - both rendered by `cargo xtask` from the global
+      # values in .oxdock/template/_global/render-pin.json; do not
+      # edit by hand, edit that file instead. The action fetches the
+      # prebuilt tarball for the tag and puts `oxdock-render` on
+      # PATH; the verify step below fails closed if a replaced asset
+      # yields different bytes. xtask invokes the binary from PATH;
+      # it is not a Cargo dependency.
+      - uses: jzombie/rust-oxdock@82ba28420b08621a95292dbf6cb716f197f25ed5 # v0.52.1-alpha
+        with:
+          product: oxdock-render
+          version: v0.52.1-alpha
+      - name: Verify oxdock-render binary digest
         shell: bash
         run: |
           set -euo pipefail
-          version="v0.52.1-alpha"
-          sha256="0cba6f3463b8f422eebb25f84152f31ad93325c7c3bffb018033237ff755d8c2"
-          asset="oxdock-render-x86_64-unknown-linux-musl.tar.gz"
-          base="https://github.com/jzombie/rust-oxdock/releases/download/${version}"
-          curl -fsSL -o "/tmp/${asset}" "${base}/${asset}"
-          printf '%s  /tmp/%s\n' "${sha256}" "${asset}" | sha256sum -c -
-          tar -xzf "/tmp/${asset}" -C /tmp
-          install -D -m 0755 /tmp/oxdock-render "$HOME/.cargo/bin/oxdock-render"
-          oxdock-render --version
+          bin="$(command -v oxdock-render)"
+          printf '%s  %s\n' "6b53b0ed0e289459ae361e7430a388d5fda40660e25fa3787cdf9a016291ac06" "${bin}" | sha256sum -c -
       # `cargo xtask` regenerates the SVGs, rewrites the version
       # values from [workspace.package], and renders README.md,
       # SPEC.md, SECURITY.md, and this workflow from the templates

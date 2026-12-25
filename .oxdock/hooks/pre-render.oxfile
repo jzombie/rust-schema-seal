@@ -40,11 +40,16 @@ RUN [
 
 LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 LET $version: STRING = $manifest.workspace.package.version
-LET $caps: LIST<STRING> = TEXT_EXTRACT($version, "^([0-9]+)\\.([0-9]+)\\.([0-9]+)(-[0-9A-Za-z.-]+)?$")
-IF LEN($caps) < 4 {
+LET $split: LIST<STRING> = TEXT_SPLIT($version, "-")
+LET $core: STRING = $split.0
+LET $parts: LIST<STRING> = TEXT_SPLIT($core, ".")
+IF LEN($parts) != 3 {
   FAIL "workspace.package.version '{{ $version }}' is not a three-part version (want X.Y.Z with optional -suffix)"
 }
-LET $version_req: STRING = "{{ $caps.1 }}.{{ $caps.2 }}"
+LET $major: INT = INT($parts.0)
+LET $minor: INT = INT($parts.1)
+LET $patch: INT = INT($parts.2)
+LET $version_req: STRING = "{{ $major }}.{{ $minor }}"
 LET $version_series: STRING = "{{ $version_req }}.x"
 TYPE VERSION_TRIO = MAP<
   version: STRING,

@@ -253,7 +253,7 @@ readers may not read new rows (the nullable-relaxation case), so a
 
 ## Keyless drift locking (no keys, no signatures)
 
-Code is the source of truth and `schemas/<id>.v<version>.json` is the
+Code is the source of truth and `schemas/<id>.v<version>.schema.json` (or the rolling `schemas/<id>.schema.json`) is the
 lock. Dump specs to lockfiles, check a compiled spec against lockfile
 JSON at startup, and gate every test run:
 
@@ -302,7 +302,7 @@ assert!(matches!(
 // the temp dir is not a git worktree, so it skips cleanly by design.
 assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir, false);
 assert_chain_compatible(&dir);
-assert_specs_committed(&[spec.clone()], &dir, ".");
+assert_specs_committed(&[spec.clone()], &dir, ".", false);
 
 let _ = std::fs::remove_dir_all(&dir);
 # Ok(())
@@ -346,6 +346,13 @@ entrypoint (see below);
 the `schema-seal` CLI binary seals and verifies already-serialized
 files on disk. No environment variables are involved in any of
 them — writing happens exactly when a generator entrypoint runs.
+
+**Rolling dumps.** Pass `rolling: true` to the dump and to both
+gates. That keeps one stable file, `schemas/<id>.schema.json`,
+instead of one file per version. A version bump then edits that
+file in place. Old versioned files are deleted on dump. The gates
+fail if one is left behind. Paths come from
+`schema_seal::spec_lockfile_path`.
 
 ## Signing and trust stores (optional)
 

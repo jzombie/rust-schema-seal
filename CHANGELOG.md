@@ -6,10 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [0.5.0] - 2026-12-25
 
+### Added
+
+- `spec_lockfile_path(dir, spec, rolling)` at the crate root: the unified bare-lockfile path resolver every writer and gate shares. `lockfile_path` (accumulate: `<id>.v<version>.schema.json`) and `rolling_lockfile_path` (rolling: `<id>.schema.json`, stable across versions) are its two modes. Schema lockfiles carry the `.schema.json` suffix so they never look like ordinary data JSON.
+
 ### Changed
 
-- [breaking] `dump_specs_to_dir` takes a `rolling: bool` parameter. With `rolling: true`, a dump additionally deletes superseded bare `<id>.v<older>.json` files for dumped ids (sealed envelopes and other ids untouched), leaving only the current file per id. With `rolling: false`, all version files accumulate beside each other, as before. A rolling dump carrying two versions of one id is an error.
-- [breaking] `testing::assert_lockfiles_match` takes a `rolling: bool` parameter; with `rolling: true` it fails while a stale `<id>.v<older>.json` file for a dumped id remains in `dir`.
+- [breaking] Bare lockfiles now end in `.schema.json`: `lockfile_path` returns `<id>.v<version>.schema.json` instead of `<id>.v<version>.json` (rolling: `<id>.schema.json`). Existing `0.4.x` `schemas/*.v<N>.json` lockfiles must be regenerated or renamed on upgrade, or `dump_specs_to_dir`, `assert_lockfiles_match`, `assert_chain_compatible`, and `assert_specs_committed` will not find them. Ordinary `*.json` data files are never treated as lockfiles.
+- [breaking] `dump_specs_to_dir` takes a `rolling: bool` parameter. With `rolling: true` it writes the stable `<id>.schema.json` and deletes bare `<id>.v<version>.schema.json` files for dumped ids — sealed envelopes, other ids, and ordinary data JSON untouched — so a version bump rewrites the same file and diffs in place. With `rolling: false`, all version files accumulate beside each other, as before. A rolling dump carrying two versions of one id, or an id ending in a version-like `.v<tail>` suffix, is an error.
+- [breaking] `testing::assert_lockfiles_match` takes a `rolling: bool` parameter; with `rolling: true` it reads the stable `<id>.schema.json` and fails while a stale versioned bare lockfile for a gated id remains in `dir`. Duplicate specs and two rolling versions of one id fail up front, with the same rules the dump side enforces.
+- [breaking] `testing::assert_specs_committed` takes a `rolling: bool` parameter and resolves lockfile paths through the same resolver, so the commit gate works for rolling dumps (it previously always looked for `<id>.v<version>.json`).
 
 ## [0.4.1] - 2026-12-25
 

@@ -42,6 +42,7 @@ release_usage_commands = [
 ]
 release_publish_crates_io = true
 release_github_release = true
+release_installer_variant = "generic"
 
 [[bin]]
 name = "schema-seal"

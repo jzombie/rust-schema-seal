@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- `LogicalType::Map { value, nullable }` (`{"map":{"value":...}}`, plus
+  `"nullable":true` only when set, crate-minor: existing canonical
+  bytes unchanged): homogeneous JSON objects with arbitrary string
+  keys and one shared value type, nestable with `Table` and `List` up
+  to `MAX_NESTING_DEPTH`. Null map values are rejected like null list
+  elements unless `nullable: true` declares optional values (the flag
+  is omitted from the wire when required; keys are always required);
+  map keys are data, so strict mode never rejects undeclared keys
+  inside a map. Value differences — including the `nullable` flag —
+  are `Major` like list elements and nested fields. Maps to Arrow
+  `Map` with `Utf8` keys under the `arrow` feature (value-field
+  nullability follows the flag), with recursive batch null checks
+  under `arrow-array`.
+- Breaking (crate-minor for 0.x): `LogicalType` gains the `Map`
+  variant, so downstream exhaustive matches on `LogicalType` must add
+  an arm.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

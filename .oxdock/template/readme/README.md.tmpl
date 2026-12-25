@@ -84,6 +84,18 @@ let spec = TableSchema {
             true,
             "Tags.",
         ),
+        // Homogeneous map: arbitrary string keys, one shared value type.
+        // `nullable: true` makes the values optional (`null` allowed);
+        // omit it (or `false`) for required values.
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 assert!(spec.columns[4].description.is_none());
@@ -568,11 +580,13 @@ through the same `Validator` under the `arrow`, `arrow-array`, and
 The unified `Validator` checks a `serde_json::Value` against the
 code-derived spec: non-nullable columns must be present and non-null,
 JSON types must match each `LogicalType` (including range-checked
-scalars), nested `Table` values recurse, `List` elements are each
-checked. Compile once with `Validator::strict` (writers: unknown keys
-fail) or `Validator::open` (readers: unknown keys and missing nullable
-fields tolerated); construction validates the spec and caches its
-fingerprint, so per-row validation pays no SHA-256. JSON validation is
+scalars), nested `Table` values recurse, `List` elements and `Map`
+values are each checked (map keys are data, so strict mode allows
+arbitrary keys inside a map). Compile once with `Validator::strict`
+(writers: unknown keys fail) or `Validator::open` (readers: unknown
+keys and missing nullable fields tolerated); construction validates
+the spec and caches its fingerprint, so per-row validation pays no
+SHA-256. JSON validation is
 structural wire checking: decimals, temporals, and binaries travel as
 strings/numbers and are not format-checked:
 

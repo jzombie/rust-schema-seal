@@ -99,10 +99,23 @@ fn gen_scalar(rng: &mut StdRng) -> LogicalType {
 
 fn gen_type(rng: &mut StdRng, depth: usize) -> LogicalType {
     // Bias toward nesting; allow 2 past MAX to exercise truncation.
+    // All three containers nest: tables via fields, lists/maps via one
+    // unnamed shared type (rendered inside a single leaf row).
     if depth <= MAX_NESTING_DEPTH + 1 && rng.random_bool(0.35) {
-        let n = rng.random_range(1..=3);
-        let fields = (0..n).map(|_| gen_col(rng, depth + 1)).collect();
-        return LogicalType::Table { fields };
+        return match rng.random_range(0..=2) {
+            0 => {
+                let n = rng.random_range(1..=3);
+                let fields = (0..n).map(|_| gen_col(rng, depth + 1)).collect();
+                LogicalType::Table { fields }
+            }
+            1 => LogicalType::List {
+                element: Box::new(gen_type(rng, depth + 1)),
+            },
+            _ => LogicalType::Map {
+                nullable: rng.random_bool(0.3),
+                value: Box::new(gen_type(rng, depth + 1)),
+            },
+        };
     }
     gen_scalar(rng)
 }
@@ -503,6 +516,48 @@ fn empty_and_over_depth_inputs_terminate() {
     let svg = schema_to_svg(&deep);
     assert_svg_invariants(&svg, &deep);
     assert!(svg.contains("max depth"), "svg placeholder, got:\n{svg}");
+
+    // MAX + 2 nested maps/lists: both renderers must terminate with a
+    // capped placeholder inside the single leaf row, never recurse.
+    let mut inner = LogicalType::Utf8;
+    for i in (0..MAX_NESTING_DEPTH + 2).rev() {
+        inner = if i % 2 == 0 {
+            LogicalType::Map {
+                nullable: false,
+                value: Box::new(inner),
+            }
+        } else {
+            LogicalType::List {
+                element: Box::new(inner),
+            }
+        };
+    }
+    let deep_map = schema_seal::TableSchema {
+        id: "deep_map".into(),
+        version: "1".into(),
+        description: None,
+        order_significant: true,
+        columns: vec![ColumnSpec::new("root", inner, true, "R.")],
+    };
+    let md = schema_to_markdown(&deep_map);
+    assert_markdown_invariants(&md, &deep_map);
+    assert!(
+        md.contains("map(...)") || md.contains("list(...)"),
+        "over-depth container placeholder, got:\n{md}"
+    );
+    let svg = schema_to_svg(&deep_map);
+    assert_svg_invariants(&svg, &deep_map);
+    // The SVG label caps visible container levels with an explicit
+    // `kind(...)` placeholder (balanced parens), never a mid-token
+    // byte cut that hides the placeholder.
+    assert!(
+        svg.contains("map(...)") || svg.contains("list(...)"),
+        "svg capped container label, got:\n{svg}"
+    );
+    assert!(
+        svg.contains("map(utf8, list(map(utf8, list(...))))"),
+        "svg bounded container label, got:\n{svg}"
+    );
 }
 
 #[test]

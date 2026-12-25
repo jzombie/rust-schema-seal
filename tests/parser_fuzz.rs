@@ -6,7 +6,10 @@
 //! fixed-seed `StdRng`, fixed timestamp. Run: `cargo test --test parser_fuzz`.
 
 use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
-use schema_seal::{diff, verifying_key_from_hex, ColumnSpec, LogicalType, SealedFile, TableSchema};
+use schema_seal::{
+    diff, verifying_key_from_hex, ColumnSpec, LogicalType, SealedFile, TableSchema, Validate,
+    Validator,
+};
 use std::collections::BTreeMap;
 
 const SEED: u64 = 0xF422_1EAF;
@@ -64,10 +67,23 @@ fn gen_string(rng: &mut StdRng, max_tokens: usize) -> String {
 
 fn gen_type(rng: &mut StdRng, depth: usize) -> LogicalType {
     if depth < 20 && rng.random_bool(0.3) {
-        let fields = (0..rng.random_range(0..=3))
-            .map(|_| gen_col(rng, depth + 1))
-            .collect();
-        return LogicalType::Table { fields };
+        // All three containers recurse the same way: tables via named
+        // fields, lists/maps via one unnamed shared type.
+        return match rng.random_range(0..=2) {
+            0 => {
+                let fields = (0..rng.random_range(0..=3))
+                    .map(|_| gen_col(rng, depth + 1))
+                    .collect();
+                LogicalType::Table { fields }
+            }
+            1 => LogicalType::List {
+                element: Box::new(gen_type(rng, depth + 1)),
+            },
+            _ => LogicalType::Map {
+                nullable: rng.random_bool(0.3),
+                value: Box::new(gen_type(rng, depth + 1)),
+            },
+        };
     }
     match rng.random_range(0..=6) {
         0 => LogicalType::Utf8,
@@ -176,7 +192,18 @@ fn byte_mutations_of_valid_seal_never_panic() {
         version: "1".into(),
         description: None,
         order_significant: true,
-        columns: vec![ColumnSpec::new("c", LogicalType::Utf8, true, "C.")],
+        columns: vec![
+            ColumnSpec::new("c", LogicalType::Utf8, true, "C."),
+            ColumnSpec::new(
+                "m",
+                LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::UInt64),
+                },
+                false,
+                "M.",
+            ),
+        ],
     };
     let sealed = SealedFile::seal(schema, &sk, Default::default(), SEALED_AT).expect("valid seals");
     let valid = sealed.to_json_pretty();
@@ -269,6 +296,57 @@ fn deep_nesting_is_rejected_safely() {
     let mut rng = StdRng::seed_from_u64(SEED + 3);
     let sk = signing_key(&mut rng);
     assert!(SealedFile::seal(deep, &sk, Default::default(), SEALED_AT).is_err());
+
+    // Programmatic over-depth maps (pure and interleaved with lists)
+    // also reject at seal time, never panic on the way there.
+    let mut inner_map = LogicalType::Utf8;
+    for i in (0..schema_seal::MAX_NESTING_DEPTH + 1).rev() {
+        inner_map = if i % 2 == 0 {
+            LogicalType::Map {
+                nullable: false,
+                value: Box::new(inner_map),
+            }
+        } else {
+            LogicalType::List {
+                element: Box::new(inner_map),
+            }
+        };
+    }
+    let deep_mixed = TableSchema {
+        id: "deep_mixed".into(),
+        version: "1".into(),
+        description: None,
+        order_significant: true,
+        columns: vec![ColumnSpec::new("root", inner_map, true, "R.")],
+    };
+    let mut rng = StdRng::seed_from_u64(SEED + 3);
+    let sk = signing_key(&mut rng);
+    assert!(SealedFile::seal(deep_mixed, &sk, Default::default(), SEALED_AT).is_err());
+
+    // 500-deep JSON maps: serde's recursion limit (128) must turn this
+    // into `Err`, never a stack overflow.
+    let mut s = String::from(
+        r#"{"id":"d","version":"1","order_significant":true,"columns":[{"name":"c","logical_type":"#,
+    );
+    for _ in 0..500 {
+        s.push_str(r#"{"map":{"value":"#);
+    }
+    s.push_str(r#""utf8"#);
+    for _ in 0..500 {
+        s.push_str("}}");
+    }
+    s.push_str(r#","nullable":true,"description":"d"}]}"#);
+    match serde_json::from_str::<TableSchema>(&s) {
+        Err(_) => {}
+        Ok(schema) => {
+            let mut rng = StdRng::seed_from_u64(SEED + 2);
+            let sk = signing_key(&mut rng);
+            assert!(
+                SealedFile::seal(schema, &sk, Default::default(), SEALED_AT).is_err(),
+                "over-depth map JSON must be rejected"
+            );
+        }
+    }
 }
 
 #[test]
@@ -287,6 +365,86 @@ fn key_parsing_never_panics() {
     if !bad.is_empty() {
         bad[0] = if bad[0] == b'0' { b'1' } else { b'0' };
         let _ = verifying_key_from_hex(&String::from_utf8_lossy(&bad));
+    }
+}
+
+fn gen_value(rng: &mut StdRng, depth: usize) -> serde_json::Value {
+    if depth < 6 && rng.random_bool(0.4) {
+        return match rng.random_range(0..=1) {
+            0 => serde_json::Value::Array(
+                (0..rng.random_range(0..=3))
+                    .map(|_| gen_value(rng, depth + 1))
+                    .collect(),
+            ),
+            _ => {
+                let mut obj = serde_json::Map::new();
+                for _ in 0..rng.random_range(0..=3) {
+                    // Duplicate hostile keys collapse in the map; that is
+                    // fine — the walker must stay total either way.
+                    obj.insert(gen_string(rng, 3), gen_value(rng, depth + 1));
+                }
+                serde_json::Value::Object(obj)
+            }
+        };
+    }
+    match rng.random_range(0..=7) {
+        0 => serde_json::Value::Null,
+        1 => serde_json::Value::Bool(rng.random_bool(0.5)),
+        2 => serde_json::json!(rng.random::<i64>()),
+        3 => serde_json::json!(rng.random::<u64>()),
+        4 => serde_json::json!(rng.random::<f64>() * 1e308),
+        5 => serde_json::Value::String(gen_string(rng, 4)),
+        6 => serde_json::json!("99999999999999999999999"),
+        _ => serde_json::json!(-1),
+    }
+}
+
+#[test]
+fn random_values_against_random_map_schemas_never_panic() {
+    // The new `Map` walker (and its List/Table neighbours): random
+    // schemas × random hostile JSON values. `Ok`/`Err` are both fine;
+    // a panic, hang, or stack overflow is the failure mode. Schemas
+    // that pass construction must validate deterministically in both
+    // modes, and diffing two random schemas must stay total.
+    let mut rng = StdRng::seed_from_u64(SEED + 7);
+    for _ in 0..500 {
+        let schema = TableSchema {
+            id: "fz".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new_without_description(
+                "c",
+                gen_type(&mut rng, 0),
+                rng.random_bool(0.5),
+            )],
+        };
+        let value = gen_value(&mut rng, 0);
+        for validator in [Validator::strict(&schema), Validator::open(&schema)]
+            .into_iter()
+            .flatten()
+        {
+            let doc = serde_json::json!({"c": value});
+            let first = validator.validate(&doc);
+            let second = validator.validate(&doc);
+            assert_eq!(first, second, "validation must be deterministic");
+        }
+        let other = TableSchema {
+            id: "fz".into(),
+            version: "2".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new_without_description(
+                "c",
+                gen_type(&mut rng, 0),
+                rng.random_bool(0.5),
+            )],
+        };
+        let _ = diff(&schema, &other);
+        // Rendering the random types (incl. over-depth maps/lists) is
+        // infallible and bounded. (No non-empty assert: a hostile empty
+        // `Custom` name legitimately renders as "".)
+        let _ = schema_seal::arrow_type_name(&schema.columns[0].logical_type);
     }
 }
 

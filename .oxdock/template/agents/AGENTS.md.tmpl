@@ -66,7 +66,7 @@ which are minor-bump only.
      the series spelling only moves on minors).
    - Minor-bump content: opening abstract (lines 3-4) must name
      every column kind §3 documents (nested struct columns,
-     homogeneous lists, custom scalar types): add any new kind
+     homogeneous lists, homogeneous maps, custom scalar types): add any new kind
      here when §3 gains one.
    - Minor-bump content: §3 must document the wire form of any new
      `LogicalType`

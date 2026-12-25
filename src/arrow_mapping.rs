@@ -7,7 +7,9 @@
 //! `--features arrow`.
 //!
 //! Semantics mirror the infallible [`crate::arrow_type_name`] renderer
-//! (scalars 1:1, `Table` to `Struct`, `Custom` defaults to `Utf8`), except
+//! (scalars 1:1, `Table` to `Struct`, `List` to `List`, `Map` to `Map`
+//! with `Utf8` keys and value nullability from the map's `nullable`
+//! flag, `Custom` defaults to `Utf8`), except
 //! that real `DataType` construction cannot truncate: tables nested deeper
 //! than [`crate::MAX_NESTING_DEPTH`] on unvalidated inputs return
 //! [`crate::SealError::BadType`] instead of a lossy placeholder. Seal (and
@@ -267,6 +269,32 @@ fn to_arrow_type_depth(
             Ok(DataType::List(Arc::new(Field::new(
                 "element", inner, false,
             ))))
+        }
+        LogicalType::Map { value, nullable } => {
+            // Keys are always `Utf8` and required; the entries `value`
+            // field carries the map's `nullable` flag. `keys_sorted` is
+            // `false`: JSON object key order is data, not a contract, so
+            // producers must not be forced to sort entries. Depth counts
+            // like tables so unvalidated inputs can't recurse past
+            // [`MAX_NESTING_DEPTH`].
+            let map_depth = depth + 1;
+            if map_depth > MAX_NESTING_DEPTH {
+                return Err(SealError::BadType(format!(
+                    "nested map depth {map_depth} exceeds max {MAX_NESTING_DEPTH}"
+                )));
+            }
+            let inner = to_arrow_type_depth(value, custom, map_depth)?;
+            let entries = DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", inner, *nullable),
+                ]
+                .into(),
+            );
+            Ok(DataType::Map(
+                Arc::new(Field::new("entries", entries, false)),
+                false,
+            ))
         }
         LogicalType::Table { fields } => {
             let table_depth = depth + 1;
@@ -804,6 +832,79 @@ mod tests {
             };
         }
         assert!(matches!(to_arrow_type(&deep), Err(SealError::BadType(_))));
+    }
+
+    #[test]
+    fn map_maps_to_arrow_map_with_utf8_keys() {
+        match to_arrow_type(&LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::UInt64),
+        })
+        .unwrap()
+        {
+            DataType::Map(field, keys_sorted) => {
+                assert!(!keys_sorted, "map keys are data, not sorted contract");
+                assert_eq!(field.name(), "entries");
+                assert!(!field.is_nullable());
+                match field.data_type() {
+                    DataType::Struct(entries) => {
+                        assert_eq!(entries.len(), 2);
+                        assert_eq!(entries[0].name(), "key");
+                        assert_eq!(entries[0].data_type(), &DataType::Utf8);
+                        assert!(!entries[0].is_nullable());
+                        assert_eq!(entries[1].name(), "value");
+                        assert_eq!(entries[1].data_type(), &DataType::UInt64);
+                        assert!(!entries[1].is_nullable());
+                    }
+                    other => panic!("expected entries Struct, got {other:?}"),
+                }
+            }
+            other => panic!("expected Map, got {other:?}"),
+        }
+        // Nested maps recurse with the same key shape.
+        match to_arrow_type(&LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::Map {
+                nullable: false,
+                value: Box::new(LogicalType::Utf8),
+            }),
+        })
+        .unwrap()
+        {
+            DataType::Map(field, _) => match field.data_type() {
+                DataType::Struct(entries) => {
+                    assert!(matches!(entries[1].data_type(), DataType::Map(_, _)));
+                }
+                other => panic!("expected entries Struct, got {other:?}"),
+            },
+            other => panic!("expected Map, got {other:?}"),
+        }
+        // Optional values ride on the entries `value` field only.
+        match to_arrow_type(&LogicalType::Map {
+            value: Box::new(LogicalType::UInt64),
+            nullable: true,
+        })
+        .unwrap()
+        {
+            DataType::Map(field, _) => match field.data_type() {
+                DataType::Struct(entries) => {
+                    assert!(!entries[0].is_nullable(), "keys stay required");
+                    assert!(entries[1].is_nullable(), "optional values");
+                }
+                other => panic!("expected entries Struct, got {other:?}"),
+            },
+            other => panic!("expected Map, got {other:?}"),
+        }
+        // Over-depth maps error instead of recursing.
+        let mut deep = LogicalType::Utf8;
+        for _ in 0..=MAX_NESTING_DEPTH {
+            deep = LogicalType::Map {
+                nullable: false,
+                value: Box::new(deep),
+            };
+        }
+        let err = to_arrow_type(&deep).unwrap_err();
+        assert!(err.to_string().contains("nested map depth"), "{err}");
     }
 
     #[test]

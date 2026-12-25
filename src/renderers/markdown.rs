@@ -137,6 +137,15 @@ fn type_label(lt: &LogicalType, budget: usize) -> String {
         LogicalType::List { element } => {
             format!("list({})", type_label(element, budget - 1))
         }
+        LogicalType::Map { .. } if budget == 0 => "map(...)".into(),
+        LogicalType::Map { value, nullable } => {
+            let inner = type_label(value, budget - 1);
+            if *nullable {
+                format!("map(utf8, {inner}?)")
+            } else {
+                format!("map(utf8, {inner})")
+            }
+        }
         _ => lt.as_str(),
     }
 }
@@ -334,6 +343,43 @@ mod tests {
              | `a` | `utf8` | required | A. |\n\
              | `t` | `table(b: int64)` | nullable | T. |\n\
              | `t`.`b` | `int64` | nullable | B. |\n"
+        );
+    }
+
+    #[test]
+    fn map_columns_render_their_value_type() {
+        let schema = TableSchema {
+            id: "s".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![col(
+                "languages",
+                LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::UInt64),
+                },
+                true,
+                "L.",
+            )],
+        };
+        let md = schema_to_markdown(&schema);
+        assert!(
+            md.contains("| `languages` | `map(utf8, uint64)` | nullable | L. |\n"),
+            "got:\n{md}"
+        );
+        // Over-budget nesting truncates instead of recursing forever.
+        assert_eq!(type_label(&schema.columns[0].logical_type, 0), "map(...)");
+        // Optional values keep their `?` marker (never silently dropped).
+        assert_eq!(
+            type_label(
+                &LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: true,
+                },
+                4
+            ),
+            "map(utf8, uint64?)"
         );
     }
 

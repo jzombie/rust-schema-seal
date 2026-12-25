@@ -39,12 +39,12 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 
 ```toml
 [dependencies]
-schema-seal = "0.3"
+schema-seal = "0.4"
 # Optional Arrow schema conversion and validation (`arrow` feature):
-# schema-seal = { version = "0.3", features = ["arrow"] }
+# schema-seal = { version = "0.4", features = ["arrow"] }
 # Optional Arrow batch construction and validation (`arrow-array` feature,
 # implies `arrow`):
-# schema-seal = { version = "0.3", features = ["arrow-array"] }
+# schema-seal = { version = "0.4", features = ["arrow-array"] }
 ```
 
 Sealing needs no extra key crate: key types are re-exported as
@@ -102,6 +102,18 @@ let spec = TableSchema {
             },
             true,
             "Tags.",
+        ),
+        // Homogeneous map: arbitrary string keys, one shared value type.
+        // `nullable: true` makes the values optional (`null` allowed);
+        // omit it (or `false`) for required values.
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
         ),
     ],
 };
@@ -587,11 +599,13 @@ through the same `Validator` under the `arrow`, `arrow-array`, and
 The unified `Validator` checks a `serde_json::Value` against the
 code-derived spec: non-nullable columns must be present and non-null,
 JSON types must match each `LogicalType` (including range-checked
-scalars), nested `Table` values recurse, `List` elements are each
-checked. Compile once with `Validator::strict` (writers: unknown keys
-fail) or `Validator::open` (readers: unknown keys and missing nullable
-fields tolerated); construction validates the spec and caches its
-fingerprint, so per-row validation pays no SHA-256. JSON validation is
+scalars), nested `Table` values recurse, `List` elements and `Map`
+values are each checked (map keys are data, so strict mode allows
+arbitrary keys inside a map). Compile once with `Validator::strict`
+(writers: unknown keys fail) or `Validator::open` (readers: unknown
+keys and missing nullable fields tolerated); construction validates
+the spec and caches its fingerprint, so per-row validation pays no
+SHA-256. JSON validation is
 structural wire checking: decimals, temporals, and binaries travel as
 strings/numbers and are not format-checked:
 

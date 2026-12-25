@@ -62,7 +62,14 @@ fn truncate_label(mut s: String) -> String {
     s
 }
 
-fn short_label(lt: &LogicalType) -> String {
+/// Max `List`/`Map`/`Table` expansions shown in a leaf label before
+/// an explicit `list(...)`/`map(...)`/`table(...)` placeholder stands
+/// in for the rest. The placeholder is the point: byte-truncating the
+/// full `as_str()` hid it mid-token (`map(utf8, list(map(utf8, …`),
+/// silently omitting the container kind and the closing parens.
+const MAX_LABEL_CONTAINER_LEVELS: usize = 3;
+
+fn short_label(lt: &LogicalType, depth: usize) -> String {
     match lt {
         LogicalType::Table { fields } => {
             let names: Vec<&str> = fields.iter().take(4).map(|f| f.name.as_str()).collect();
@@ -72,7 +79,53 @@ fn short_label(lt: &LogicalType) -> String {
             }
             truncate_label(s)
         }
-        _ => truncate_label(lt.as_str()),
+        _ => {
+            // Schema-relative budget first (like the markdown
+            // renderer): containers under `depth` nested tables get
+            // the remaining levels, capped by the visible-label limit.
+            let budget = MAX_NESTING_DEPTH
+                .saturating_sub(depth)
+                .min(MAX_LABEL_CONTAINER_LEVELS);
+            truncate_label(bounded_label(lt, budget))
+        }
+    }
+}
+
+/// Label with at most `budget` container expansions; deeper containers
+/// render their `kind(...)` placeholder (mirrors the markdown
+/// renderer's `type_label`), so the result is always balanced and
+/// self-describing. Scalars delegate to `as_str` (exact, unbounded
+/// only through the caller's byte cap). Inner tables show at most
+/// four fields, then `…`, like the header summary.
+fn bounded_label(lt: &LogicalType, budget: usize) -> String {
+    match lt {
+        LogicalType::List { .. } if budget == 0 => "list(...)".into(),
+        LogicalType::List { element } => {
+            format!("list({})", bounded_label(element, budget - 1))
+        }
+        LogicalType::Map { .. } if budget == 0 => "map(...)".into(),
+        LogicalType::Map { value, nullable } => {
+            let inner = bounded_label(value, budget - 1);
+            if *nullable {
+                format!("map(utf8, {inner}?)")
+            } else {
+                format!("map(utf8, {inner})")
+            }
+        }
+        LogicalType::Table { .. } if budget == 0 => "table(...)".into(),
+        LogicalType::Table { fields } => {
+            let inner: Vec<String> = fields
+                .iter()
+                .take(4)
+                .map(|f| format!("{}: {}", f.name, bounded_label(&f.logical_type, budget - 1)))
+                .collect();
+            if fields.len() > 4 {
+                format!("table({}, …)", inner.join(", "))
+            } else {
+                format!("table({})", inner.join(", "))
+            }
+        }
+        _ => lt.as_str(),
     }
 }
 
@@ -187,7 +240,7 @@ fn render_cols(
                     tx = x + 14,
                     ty = *y + 24,
                     name = escape_xml(&c.name),
-                    label = escape_xml(&short_label(&c.logical_type)),
+                    label = escape_xml(&short_label(&c.logical_type, depth)),
                     req = req(c.nullable)
                 ));
                 if let Some(d) = desc {
@@ -231,7 +284,7 @@ fn render_cols(
                 {
                     format!("table {{ … max depth {} … }}", MAX_NESTING_DEPTH)
                 } else {
-                    short_label(&c.logical_type)
+                    short_label(&c.logical_type, depth)
                 };
                 let desc = c.description.as_deref().filter(|s| !s.trim().is_empty());
                 let rh = if desc.is_some() { ROW_H_DESC } else { ROW_H };
@@ -529,6 +582,72 @@ mod tests {
         assert!(
             svg[pt..ct].contains("</g>"),
             "child outside parent scope, got:\n{svg}"
+        );
+    }
+
+    #[test]
+    fn deep_container_labels_show_placeholders_not_mid_token_cuts() {
+        // Shallow containers render in full...
+        let shallow = TableSchema {
+            id: "s".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new_without_description(
+                "languages",
+                LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::List {
+                        element: Box::new(LogicalType::UInt64),
+                    }),
+                },
+                true,
+            )],
+        };
+        let svg = schema_to_svg(&shallow);
+        assert!(
+            svg.contains(": map(utf8, list(uint64)) (nullable)"),
+            "shallow label in full, got:\n{svg}"
+        );
+
+        // ...while deep chains show an explicit placeholder (balanced
+        // parens) instead of a byte cut that hides the container kind.
+        let mut deep = LogicalType::Utf8;
+        for _ in 0..MAX_NESTING_DEPTH + 2 {
+            deep = LogicalType::Map {
+                nullable: false,
+                value: Box::new(deep),
+            };
+        }
+        let schema = TableSchema {
+            columns: vec![ColumnSpec::new_without_description("m", deep, true)],
+            ..shallow.clone()
+        };
+        let svg = schema_to_svg(&schema);
+        assert!(
+            svg.contains(": map(utf8, map(utf8, map(utf8, map(...)))) (nullable)"),
+            "bounded label with visible placeholder, got:\n{svg}"
+        );
+        assert_eq!(bounded_label(&LogicalType::Utf8, 0), "utf8");
+        assert_eq!(
+            bounded_label(
+                &LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::Utf8),
+                },
+                0
+            ),
+            "map(...)"
+        );
+        assert_eq!(
+            bounded_label(
+                &LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: true,
+                },
+                3
+            ),
+            "map(utf8, uint64?)"
         );
     }
 }

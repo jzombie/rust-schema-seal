@@ -5,8 +5,9 @@
 //!
 //! Enforcement is the unified [`crate::Validator`] through
 //! `Validate<RecordBatch>` (schema contract plus recursive null checks:
-//! non-nullable `Table` fields inside valid structs, and null elements
-//! inside valid lists, mirroring JSON validation) and
+//! non-nullable `Table` fields inside valid structs, null elements
+//! inside valid lists, and null entries/keys, required null values,
+//! plus duplicate keys inside valid maps, mirroring JSON validation) and
 //! [`Validator::build_record_batch`], which enforces the spec on named
 //! `(column, array)` pairs _before_ assembly, so a positional swap of
 //! same-type columns fails instead of shipping. The validator's cached
@@ -14,9 +15,12 @@
 //! custom-type mapper apply throughout, so no separate
 //! `*_with_fingerprint` parameters.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StructArray};
+use arrow_array::{
+    Array, ArrayRef, LargeStringArray, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+};
 use arrow_schema::Schema as ArrowSchema;
 
 use crate::arrow_mapping::{validate_arrow_schema_inner, CustomTypeMapper, MetadataMap, Stamped};
@@ -34,8 +38,11 @@ fn validation_failure(path: impl Into<String>, message: impl Into<String>) -> Va
 /// (under `mapper`), and no nulls where the spec forbids them, checked
 /// recursively, mirroring JSON validation: a null inside a struct row
 /// that is itself null is ignored, a null in a non-nullable nested
-/// `Table` field of a valid struct fails, and a null element inside a
-/// valid list row fails (element nullability is not modeled).
+/// `Table` field of a valid struct fails, a null element inside a
+/// valid list row fails, and a null entry or key, a null value in a
+/// required-value map, or a duplicate key inside a valid map row
+/// fails (list element nullability is not modeled; JSON objects have
+/// unique keys, so Arrow rows must too).
 fn check_array<M: CustomTypeMapper>(
     column: &ColumnSpec,
     array: &ArrayRef,
@@ -153,6 +160,75 @@ fn check_values(
             }
             check_values(element, values, Some(&expanded), depth + 1, path)
         }
+        LogicalType::Map { value, nullable } => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| validation_failure(path, "expected map array"))?;
+            let own_valid = combined_validity(parent_valid, array);
+            // The entries struct carries its own null bitmap: a null
+            // entry can hide behind non-null key/value buffers (e.g.
+            // from a file reader bypassing checked constructors), so
+            // it is checked before either child.
+            let entries = arr.entries();
+            let keys = arr.keys();
+            let values = arr.values();
+            let offsets = arr.value_offsets();
+            // Duplicate-key rejection runs over the string buffers
+            // (the only key types the mapping produces; both widths
+            // are accepted here for directly-driven hostile arrays).
+            let string_keys = keys.as_any().downcast_ref::<StringArray>();
+            let large_keys = keys.as_any().downcast_ref::<LargeStringArray>();
+            let mut expanded = vec![false; values.len()];
+            for row in 0..arr.len() {
+                if !own_valid[row] {
+                    continue;
+                }
+                let start = offsets[row] as usize;
+                let end = offsets[row + 1] as usize;
+                let mut seen: HashSet<&str> = HashSet::new();
+                for (offset, slot) in expanded[start..end].iter_mut().enumerate() {
+                    let idx = start + offset;
+                    if entries.is_null(idx) {
+                        return Err(validation_failure(
+                            format!("{path}[{row}]"),
+                            "null map entry",
+                        ));
+                    }
+                    if row_is_null(keys, idx) {
+                        return Err(validation_failure(format!("{path}[{row}]"), "null map key"));
+                    }
+                    if row_is_null(values, idx) {
+                        if !*nullable {
+                            return Err(validation_failure(
+                                format!("{path}[{row}]"),
+                                "null map value",
+                            ));
+                        }
+                        // Optional value absent: leave the slot
+                        // invalid so recursion into a container value
+                        // skips it (like a null map/struct row).
+                    } else {
+                        *slot = true;
+                    }
+                    // JSON objects have unique keys, and a map row
+                    // must round-trip to one: reject a repeat within
+                    // this row (the same key in another row is fine).
+                    let key = string_keys
+                        .map(|a| a.value(idx))
+                        .or_else(|| large_keys.map(|a| a.value(idx)));
+                    if let Some(key) = key {
+                        if !seen.insert(key) {
+                            return Err(validation_failure(
+                                format!("{path}[{row}]"),
+                                format!("duplicate map key `{key}`"),
+                            ));
+                        }
+                    }
+                }
+            }
+            check_values(value, values, Some(&expanded), depth + 1, path)
+        }
         _ => Ok(()),
     }
 }
@@ -245,7 +321,6 @@ impl<'a, M: CustomTypeMapper> Validator<'a, M> {
             ));
         }
         {
-            use std::collections::HashSet;
             let mut seen = HashSet::with_capacity(named_columns.len());
             for (name, _) in &named_columns {
                 if !seen.insert(*name) {
@@ -355,6 +430,78 @@ mod tests {
 
     fn utf8(values: Vec<Option<&str>>) -> ArrayRef {
         Arc::new(StringArray::from(values)) as ArrayRef
+    }
+
+    /// Build a `MapArray` over `values` via unchecked constructors.
+    ///
+    /// Callers must guarantee `offsets` is monotone and ends at
+    /// `values.len()` (== `keys.len()`); `nulls` (map-row validity)
+    /// and `entries_validity` (entries-struct validity) must align
+    /// with `offsets.len() - 1` rows / `values.len()` entries. The
+    /// unchecked constructors are required because checked ones
+    /// reject the null entries/keys/values under test (as read from
+    /// a file), exactly like the list case in
+    /// `nested_nulls_recurse_into_struct_and_list`.
+    fn make_map_array(
+        offsets: Vec<i32>,
+        keys: Vec<Option<&str>>,
+        values: ArrayRef,
+        nulls: Option<Vec<bool>>,
+        entries_validity: Option<Vec<bool>>,
+    ) -> ArrayRef {
+        make_map_array_nullable(offsets, keys, values, nulls, entries_validity, false)
+    }
+
+    fn make_map_array_nullable(
+        offsets: Vec<i32>,
+        keys: Vec<Option<&str>>,
+        values: ArrayRef,
+        nulls: Option<Vec<bool>>,
+        entries_validity: Option<Vec<bool>>,
+        value_nullable: bool,
+    ) -> ArrayRef {
+        let entries_fields = arrow_schema::Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", values.data_type().clone(), value_nullable),
+        ]);
+        let entries = unsafe {
+            StructArray::new_unchecked(
+                entries_fields.clone(),
+                vec![Arc::new(StringArray::from(keys)) as ArrayRef, values],
+                entries_validity.map(|n| n.into_iter().collect::<arrow::buffer::NullBuffer>()),
+            )
+        };
+        Arc::new(unsafe {
+            MapArray::new_unchecked(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(entries_fields),
+                    false,
+                )),
+                arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(offsets)),
+                entries,
+                nulls.map(|n| n.into_iter().collect::<arrow::buffer::NullBuffer>()),
+                false,
+            )
+        }) as ArrayRef
+    }
+
+    fn map_spec(value: LogicalType) -> TableSchema {
+        TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "languages",
+                LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(value),
+                },
+                true,
+                "L.",
+            )],
+        }
     }
 
     fn valid_columns() -> Vec<(&'static str, ArrayRef)> {
@@ -749,6 +896,412 @@ mod tests {
     }
 
     #[test]
+    fn map_values_recurse_and_reject_null_keys_and_values() {
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "languages",
+                LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::UInt64),
+                },
+                true,
+                "L.",
+            )],
+        };
+        let validator = crate::Validator::strict(&spec).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&spec).unwrap());
+        // Valid rows: a two-entry map and an empty map. Arrays are
+        // built with the shared `make_map_array` helper (unchecked
+        // constructors, as read from a file).
+        let ok = make_map_array(
+            vec![0, 2, 2],
+            vec![Some("Rust"), Some("Go")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(918234), Some(7)])) as ArrayRef,
+            None,
+            None,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", ok)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // Null value inside a valid row fails (JSON parity).
+        let bad_value = make_map_array(
+            vec![0, 2],
+            vec![Some("Rust"), Some("Go")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), None])) as ArrayRef,
+            None,
+            None,
+        );
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", bad_value)])
+            .unwrap_err();
+        assert!(err.to_string().contains("null map value"), "{err}");
+
+        // Null key inside a valid row fails.
+        let bad_key = make_map_array(
+            vec![0, 1],
+            vec![None],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1)])) as ArrayRef,
+            None,
+            None,
+        );
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", bad_key)])
+            .unwrap_err();
+        assert!(err.to_string().contains("null map key"), "{err}");
+
+        // Entries under a null map row are ignored, like JSON: the null
+        // value in the second row must not fail.
+        let null_row = make_map_array(
+            vec![0, 1, 2],
+            vec![Some("Rust"), Some("Go")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), None])) as ArrayRef,
+            Some(vec![true, false]),
+            None,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", null_row)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // Null entries-struct row inside a valid map row fails, even
+        // though the key/value buffers are non-null (SEV-1).
+        let bad_entry = make_map_array(
+            vec![0, 2],
+            vec![Some("Rust"), Some("Go")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+            None,
+            Some(vec![true, false]),
+        );
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", bad_entry)])
+            .unwrap_err();
+        assert!(err.to_string().contains("null map entry"), "{err}");
+        assert_eq!(err.path, "languages[0]", "{err}");
+
+        // ...but a null entry under a null map row is ignored.
+        let null_entry_null_row = make_map_array(
+            vec![0, 1, 2],
+            vec![Some("Rust"), Some("Go")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+            Some(vec![false, true]),
+            Some(vec![false, true]),
+        );
+        let batch = validator
+            .build_record_batch(
+                Arc::clone(&sealed_schema),
+                vec![("languages", null_entry_null_row)],
+            )
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // Duplicate keys within one row cannot round-trip to a JSON
+        // object and fail (JSON/Arrow parity).
+        let dup = make_map_array(
+            vec![0, 2],
+            vec![Some("Rust"), Some("Rust")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+            None,
+            None,
+        );
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", dup)])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate map key `Rust`"),
+            "{err}"
+        );
+        assert_eq!(err.path, "languages[0]", "{err}");
+
+        // The same key in different rows is fine...
+        let across_rows = make_map_array(
+            vec![0, 1, 2],
+            vec![Some("Rust"), Some("Rust")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+            None,
+            None,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", across_rows)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // ...and duplicates under a null map row are ignored.
+        let dup_null_row = make_map_array(
+            vec![0, 2, 3],
+            vec![Some("Rust"), Some("Rust"), Some("Go")],
+            Arc::new(arrow_array::UInt64Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+            ])) as ArrayRef,
+            Some(vec![false, true]),
+            None,
+        );
+        let batch = validator
+            .build_record_batch(sealed_schema, vec![("languages", dup_null_row)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+    }
+
+    #[test]
+    fn map_container_values_recurse_with_row_validity() {
+        // SEV-2: the `expanded` mask must carry a valid map row's
+        // validity into container values (`Table`/`List`/`Map`), so
+        // nulls inside a value under a valid row fail while the same
+        // nulls under a null map row are ignored (JSON parity). The
+        // scalar `UInt64` cases above only hit the fallthrough arm.
+
+        // --- Map(Table { street?, zip! }) ---
+        let table_spec = map_spec(LogicalType::Table {
+            fields: vec![
+                ColumnSpec::new("street", LogicalType::Utf8, true, "S."),
+                ColumnSpec::new("zip", LogicalType::Utf8, false, "Z."),
+            ],
+        });
+        let validator = crate::Validator::strict(&table_spec).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&table_spec).unwrap());
+        let addr_fields = || {
+            arrow_schema::Fields::from(vec![
+                Field::new("street", DataType::Utf8, true),
+                Field::new("zip", DataType::Utf8, false),
+            ])
+        };
+        // SAFETY (per arrays below): child lengths match; unchecked
+        // because checked constructors reject the null `zip` under
+        // test in a non-nullable field (as read from a file).
+        let table_values = |streets: Vec<Option<&str>>, zips: Vec<Option<&str>>| -> ArrayRef {
+            Arc::new(unsafe {
+                StructArray::new_unchecked(
+                    addr_fields(),
+                    vec![
+                        Arc::new(StringArray::from(streets)) as ArrayRef,
+                        Arc::new(StringArray::from(zips)) as ArrayRef,
+                    ],
+                    None,
+                )
+            }) as ArrayRef
+        };
+        // Null in the non-nullable `zip` under a valid map row fails.
+        let bad = make_map_array(
+            vec![0, 2],
+            vec![Some("home"), Some("work")],
+            table_values(vec![Some("Main"), Some("1st")], vec![Some("12345"), None]),
+            None,
+            None,
+        );
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", bad)])
+            .unwrap_err();
+        assert!(err.to_string().contains("zip"), "{err}");
+
+        // The same null under a null map row is ignored; the valid
+        // second row still validates.
+        let null_row = make_map_array(
+            vec![0, 1, 2],
+            vec![Some("home"), Some("work")],
+            table_values(vec![Some("Main"), Some("1st")], vec![None, Some("12345")]),
+            Some(vec![false, true]),
+            None,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", null_row)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // --- Map(List<Utf8>) ---
+        let list_spec = map_spec(LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        });
+        let validator = crate::Validator::strict(&list_spec).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&list_spec).unwrap());
+        let list_field = || Arc::new(Field::new("element", DataType::Utf8, false));
+        // SAFETY: offsets monotone/in-bounds for `elements`; unchecked
+        // because the checked constructor rejects the null element
+        // under test (as read from a file).
+        let list_values = |offsets: Vec<i32>, elements: Vec<Option<&str>>| -> ArrayRef {
+            Arc::new(unsafe {
+                ListArray::new_unchecked(
+                    list_field(),
+                    arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(offsets)),
+                    Arc::new(StringArray::from(elements)) as ArrayRef,
+                    None,
+                )
+            }) as ArrayRef
+        };
+        // Null element inside a valid map row's list fails.
+        let bad = make_map_array(
+            vec![0, 1],
+            vec![Some("tags")],
+            list_values(vec![0, 2], vec![Some("x"), None]),
+            None,
+            None,
+        );
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", bad)])
+            .unwrap_err();
+        assert!(err.to_string().contains("null list element"), "{err}");
+
+        // The same null element under a null map row is ignored.
+        let null_row = make_map_array(
+            vec![0, 1, 2],
+            vec![Some("tags"), Some("more")],
+            list_values(vec![0, 2, 3], vec![Some("x"), None, Some("y")]),
+            Some(vec![false, true]),
+            None,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", null_row)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // --- Map(Map<UInt64>) ---
+        let map_spec_inner = map_spec(LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::UInt64),
+        });
+        let validator = crate::Validator::strict(&map_spec_inner).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&map_spec_inner).unwrap());
+        // Inner values via the shared helper (itself unchecked).
+        // Null value inside a valid outer row's inner map fails.
+        let inner_bad = make_map_array(
+            vec![0, 2],
+            vec![Some("a"), Some("b")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), None])) as ArrayRef,
+            None,
+            None,
+        );
+        let bad = make_map_array(vec![0, 1], vec![Some("outer")], inner_bad, None, None);
+        let err = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", bad)])
+            .unwrap_err();
+        assert!(err.to_string().contains("null map value"), "{err}");
+
+        // The same null under a null outer row is ignored (inner row
+        // 0 sits under outer row 0; inner row 1 is fully valid).
+        let inner = make_map_array(
+            vec![0, 2, 3],
+            vec![Some("a"), Some("b"), Some("a")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), None, Some(2)])) as ArrayRef,
+            None,
+            None,
+        );
+        let null_row = make_map_array(
+            vec![0, 1, 2],
+            vec![Some("outer"), Some("outer2")],
+            inner,
+            Some(vec![false, true]),
+            None,
+        );
+        let batch = validator
+            .build_record_batch(sealed_schema, vec![("languages", null_row)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+    }
+
+    #[test]
+    fn nullable_map_values_accept_nulls_but_present_containers_recurse() {
+        // `nullable: true` opts map values into nullability: a null
+        // value passes and skips recursion, while a present container
+        // value is still checked recursively.
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "languages",
+                LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: true,
+                },
+                true,
+                "L.",
+            )],
+        };
+        let validator = crate::Validator::strict(&spec).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&spec).unwrap());
+        let ok = make_map_array_nullable(
+            vec![0, 3],
+            vec![Some("a"), Some("b"), Some("c")],
+            Arc::new(arrow_array::UInt64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+            None,
+            None,
+            true,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", ok)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+
+        // Map(List): entry `a` is a null list (passes); entry `b` is
+        // a present list with a null element (fails).
+        let list_spec = TableSchema {
+            columns: vec![ColumnSpec::new(
+                "languages",
+                LogicalType::Map {
+                    value: Box::new(LogicalType::List {
+                        element: Box::new(LogicalType::Utf8),
+                    }),
+                    nullable: true,
+                },
+                true,
+                "L.",
+            )],
+            ..spec.clone()
+        };
+        let validator = crate::Validator::strict(&list_spec).unwrap();
+        let sealed_schema = Arc::new(crate::to_sealed_arrow_schema(&list_spec).unwrap());
+        let list_field = Arc::new(Field::new("element", DataType::Utf8, false));
+        // SAFETY: offsets monotone/in-bounds; row 0 is the null list.
+        let lists = |elements: Vec<Option<&str>>| -> ArrayRef {
+            Arc::new(unsafe {
+                ListArray::new_unchecked(
+                    list_field.clone(),
+                    arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![
+                        0, 0, 2,
+                    ])),
+                    Arc::new(StringArray::from(elements)) as ArrayRef,
+                    Some(
+                        vec![false, true]
+                            .into_iter()
+                            .collect::<arrow::buffer::NullBuffer>(),
+                    ),
+                )
+            }) as ArrayRef
+        };
+        let ok = make_map_array_nullable(
+            vec![0, 2],
+            vec![Some("a"), Some("b")],
+            lists(vec![Some("x"), Some("y")]),
+            None,
+            None,
+            true,
+        );
+        let batch = validator
+            .build_record_batch(Arc::clone(&sealed_schema), vec![("languages", ok)])
+            .unwrap();
+        validator.validate(&batch).unwrap();
+        let bad = make_map_array_nullable(
+            vec![0, 2],
+            vec![Some("a"), Some("b")],
+            lists(vec![Some("x"), None]),
+            None,
+            None,
+            true,
+        );
+        let err = validator
+            .build_record_batch(sealed_schema, vec![("languages", bad)])
+            .unwrap_err();
+        assert!(err.to_string().contains("null list element"), "{err}");
+    }
+
+    #[test]
     fn build_with_custom_mapper_uses_it_for_schema_and_arrays() {
         fn cik_mapper(
             name: &str,
@@ -835,5 +1388,11 @@ mod tests {
         };
         let err = check_values(&list, &array, None, 0, "l").unwrap_err();
         assert!(err.to_string().contains("expected list array"), "{err}");
+        let map = LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::Int32),
+        };
+        let err = check_values(&map, &array, None, 0, "m").unwrap_err();
+        assert!(err.to_string().contains("expected map array"), "{err}");
     }
 }

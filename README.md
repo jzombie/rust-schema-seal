@@ -19,6 +19,7 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 - [A spec in code: every column kind](#a-spec-in-code-every-column-kind)
 - [Evolution: diff and require_backward_compatible](#evolution-diff-and-require_backward_compatible)
 - [Keyless drift locking (no keys, no signatures)](#keyless-drift-locking-no-keys-no-signatures)
+  - [Where dumping runs: downstream code, not the CLI binary](#where-dumping-runs-downstream-code-not-the-cli-binary)
 - [Signing and trust stores (optional)](#signing-and-trust-stores-optional)
   - [Sealing with a raw key: seal, verify, pin, persist](#sealing-with-a-raw-key-seal-verify-pin-persist)
   - [Trust store: anchor, scope, and status enforcement](#trust-store-anchor-scope-and-status-enforcement)
@@ -306,6 +307,46 @@ let _ = std::fs::remove_dir_all(&dir);
 # Ok(())
 # }
 ```
+
+### Where dumping runs: downstream code, not the CLI binary
+
+A `TableSchema` is a Rust value in *your* crate's code. The
+`schema-seal` CLI binary cannot compile or evaluate another
+project's Rust; it operates only on serialized files already on disk
+(sealing, verifying, diffing, fingerprinting). So specs are
+materialized by downstream code calling the `schema_seal::testing`
+writers:
+
+- `dump_specs_to_dir` — the unconditional writer. Use it from any
+  entrypoint that intends to write: an `xtask`, an example, a
+  generator binary, or a test (as above).
+- `dump_specs_if_requested` — env-gated on `testing::ENV_DUMP`
+  (`SCHEMA_SEAL_DUMP=1`); designed for a `#[test]` so normal
+  `cargo test` stays read-only. Pair it with
+  `assert_lockfiles_match` as the per-run drift gate:
+
+```rust,ignore
+#[test]
+fn dump_schema() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+    schema_seal::testing::dump_specs_if_requested(&[my_spec()], &dir).unwrap();
+}
+
+#[test]
+fn schema_matches_committed() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+    schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir);
+}
+```
+
+Regenerate after a spec change with
+`SCHEMA_SEAL_DUMP=1 cargo test dump_schema`, then commit the dumped
+file(s). The three mechanisms are distinct: `SCHEMA_SEAL_DUMP`
+writes unsigned keyless spec JSON; `SCHEMA_SEAL_MINT` /
+`check_lock` cuts signed `.sealed.json` lockfiles (see below); the
+`schema-seal` CLI binary seals and verifies already-serialized
+files on disk. `testing::ENV_DUMP` and `testing::ENV_MINT` are the
+public names of the two env vars.
 
 ## Signing and trust stores (optional)
 

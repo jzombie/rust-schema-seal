@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Map` with `Utf8` keys under the `arrow` feature (value-field
   nullability follows the flag), with recursive batch null checks
   under `arrow-array`.
+- `testing::dump_specs_if_requested`: env-gated keyless spec dump
+  (writes only under `SCHEMA_SEAL_DUMP=1`, mirroring `check_lock`'s
+  internal `SCHEMA_SEAL_MINT` handling) so downstream dump tests
+  never read the environment themselves. Both gates share the
+  `testing::ENV_DUMP` / `testing::ENV_MINT` constants and one
+  env-flag parser.
 - Breaking (crate-minor for 0.x): `LogicalType` gains the `Map`
   variant, so downstream exhaustive matches on `LogicalType` must add
   an arm.

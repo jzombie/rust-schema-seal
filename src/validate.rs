@@ -20,7 +20,13 @@
 //! - `Table` requires a JSON object and recurses into its fields,
 //! - `List { element }` requires a JSON array and validates every element
 //!   against `element` (null elements are rejected; nullability is a
-//!   column-level property, not an element-level one).
+//!   column-level property, not an element-level one),
+//! - `Map { value, nullable }` requires a JSON object and validates
+//!   every value against `value` (null values are rejected by default,
+//!   like list elements, and accepted when `nullable: true`).
+//!   Map keys are data, not columns: arbitrary keys pass in both modes
+//!   and the strict undeclared-field check never applies inside a map
+//!   (it still applies to `Table` values nested inside the map).
 //!
 //! Directional split ([`ValidationMode`]): readers use
 //! [`Validator::open`] ([`ValidationMode::Open`], unknown keys ignored so
@@ -42,8 +48,8 @@
 //! checking. That boundary is intentional: JSON has no native
 //! decimal/timestamp/binary types to check against.
 //!
-//! Recursion depth is capped at [`MAX_NESTING_DEPTH`]: `List` and `Table`
-//! levels each count as one unit, matching the seal-time validation bound,
+//! Recursion depth is capped at [`MAX_NESTING_DEPTH`]: `List`, `Map`, and
+//! `Table` levels each count as one unit, matching the seal-time bound,
 //! so validated values can never nest deeper than a sealed lockfile.
 //!
 //! [`TableSchema`]: crate::TableSchema
@@ -392,7 +398,7 @@ fn check_unique_columns(ctx: &str, cols: &[ColumnSpec]) -> Result<(), Validation
     Ok(())
 }
 
-/// Iterative schema-depth gate: heap-stack walk over `List`/`Table`
+/// Iterative schema-depth gate: heap-stack walk over `List`/`Map`/`Table`
 /// layers, zero recursive frames. Returns `Err` the moment nesting
 /// exceeds [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH), so a 50,000-deep
 /// adversarial schema fails in bounded steps instead of overflowing the
@@ -417,6 +423,19 @@ fn check_schema_depth(ctx: &str, lt: &LogicalType) -> Result<(), ValidationFailu
                     });
                 }
                 stack.push((element, next));
+            }
+            LogicalType::Map { value, .. } => {
+                let next = depth + 1;
+                if next > crate::MAX_NESTING_DEPTH {
+                    return Err(ValidationFailure {
+                        path: ctx.into(),
+                        message: format!(
+                            "nesting depth {next} exceeds max {}",
+                            crate::MAX_NESTING_DEPTH
+                        ),
+                    });
+                }
+                stack.push((value, next));
             }
             LogicalType::Table { fields } => {
                 let next = depth + 1;
@@ -639,6 +658,62 @@ fn validate_logical_type_with_mode_depth(
                     mode,
                     next_depth,
                 )?;
+            }
+            Ok(())
+        }
+        LogicalType::Map { value, nullable } => {
+            let next_depth = depth + 1;
+            if next_depth > crate::MAX_NESTING_DEPTH {
+                return Err(ValidationFailure {
+                    path: ctx.into(),
+                    message: format!(
+                        "nesting depth {next_depth} exceeds max {}",
+                        crate::MAX_NESTING_DEPTH
+                    ),
+                });
+            }
+            let obj = v
+                .as_object()
+                .ok_or_else(|| err("expected JSON object (map)"))?;
+            // Keys are data, not columns: no strict undeclared-key check
+            // at this level (the mode still propagates into nested values,
+            // so a `Table` value inside the map is strict-checked).
+            // Error paths use bracket-quoted key notation (`ctx["a.b"]`):
+            // arbitrary keys may contain `.` or be empty, so dot notation
+            // would be ambiguous with nested `Table` field paths. The
+            // keyed path string is allocated only for container values
+            // (which recurse and may need it at any depth); leaf scalars
+            // validate against the parent `ctx` and allocate the keyed
+            // path only on the error path.
+            let value_is_container = matches!(
+                value.as_ref(),
+                LogicalType::Table { .. } | LogicalType::List { .. } | LogicalType::Map { .. }
+            );
+            for (key, item) in obj {
+                if item.is_null() {
+                    // Optional values (`nullable: true`) accept JSON
+                    // `null` and skip recursion, like a null nested
+                    // `Table` field; required values reject it.
+                    if *nullable {
+                        continue;
+                    }
+                    return Err(ValidationFailure {
+                        path: format!("{ctx}[{key:?}]"),
+                        message: "null map value".into(),
+                    });
+                }
+                if value_is_container {
+                    let item_ctx = format!("{ctx}[{key:?}]");
+                    validate_logical_type_with_mode_depth(
+                        &item_ctx, value, item, mode, next_depth,
+                    )?;
+                } else {
+                    validate_logical_type_with_mode_depth(ctx, value, item, mode, next_depth)
+                        .map_err(|mut failure| {
+                            failure.path = format!("{ctx}[{key:?}]");
+                            failure
+                        })?;
+                }
             }
             Ok(())
         }
@@ -943,6 +1018,19 @@ mod tests {
         )
         .expect_err("table guard must fire");
         assert!(err.message.contains("exceeds max"), "{err}");
+        let map = LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::Utf8),
+        };
+        let err = validate_logical_type_with_mode_depth(
+            "t",
+            &map,
+            &serde_json::json!({}),
+            ValidationMode::Open,
+            crate::MAX_NESTING_DEPTH,
+        )
+        .expect_err("map guard must fire");
+        assert!(err.message.contains("exceeds max"), "{err}");
     }
 
     #[test]
@@ -1083,6 +1171,233 @@ mod tests {
             validate_json_against_schema(&spec, &serde_json::json!({"tags": ["a", null]})).is_err()
         );
         assert!(validate_json_against_schema(&spec, &serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn map_validates_values() {
+        let spec = TableSchema {
+            id: "m".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec {
+                name: "languages".into(),
+                logical_type: LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::UInt64),
+                },
+                nullable: false,
+                description: None,
+                attrs: BTreeMap::new(),
+            }],
+        };
+        // Arbitrary keys (including non-identifier ones) are data: both
+        // modes accept any key set, empty maps included.
+        for mode_val in [
+            serde_json::json!({"languages": {"Rust": 918234, "Go": 7}}),
+            serde_json::json!({"languages": {}}),
+            serde_json::json!({"languages": {"a b.c/d": 1}}),
+        ] {
+            validate_json_against_schema(&spec, &mode_val).unwrap();
+            validate_json_against_schema_strict(&spec, &mode_val).unwrap();
+        }
+        // Non-objects, mistyped values, and null values fail in both modes.
+        for bad in [
+            serde_json::json!({"languages": ["Rust"]}),
+            serde_json::json!({"languages": {"Rust": "many"}}),
+            serde_json::json!({"languages": {"Rust": -1}}),
+            serde_json::json!({"languages": {"Rust": null}}),
+            serde_json::json!({"languages": null}),
+        ] {
+            assert!(
+                validate_json_against_schema(&spec, &bad).is_err(),
+                "open must reject {bad}"
+            );
+            assert!(
+                validate_json_against_schema_strict(&spec, &bad).is_err(),
+                "strict must reject {bad}"
+            );
+        }
+        assert!(validate_json_against_schema(&spec, &serde_json::json!({})).is_err());
+        // The null-value failure names the offending key.
+        let err = validate_json_against_schema_strict(
+            &spec,
+            &serde_json::json!({"languages": {"Rust": null}}),
+        )
+        .expect_err("null map value must fail");
+        assert_eq!(err.path, "m.languages[\"Rust\"]", "{err}");
+        assert_eq!(err.message, "null map value", "{err}");
+        // A nullable map column accepts a missing/null whole map, but a
+        // present map still rejects null values.
+        let mut nullable_spec = spec.clone();
+        nullable_spec.columns[0].nullable = true;
+        validate_json_against_schema(&nullable_spec, &serde_json::json!({})).unwrap();
+        validate_json_against_schema(&nullable_spec, &serde_json::json!({"languages": null}))
+            .unwrap();
+        assert!(validate_json_against_schema(
+            &nullable_spec,
+            &serde_json::json!({"languages": {"Rust": null}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn nullable_map_values_accept_json_null() {
+        // `nullable: true` on the map opts values into `Option`
+        // semantics: JSON `null` values pass (and skip recursion),
+        // while mistyped non-null values still fail in both modes.
+        let spec = TableSchema {
+            id: "m".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec::new(
+                "counts",
+                LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: true,
+                },
+                false,
+                "Counts.",
+            )],
+        };
+        for good in [
+            serde_json::json!({"counts": {"a": 1, "b": null}}),
+            serde_json::json!({"counts": {"b": null}}),
+            serde_json::json!({"counts": {}}),
+        ] {
+            validate_json_against_schema(&spec, &good).unwrap();
+            validate_json_against_schema_strict(&spec, &good).unwrap();
+        }
+        for bad in [
+            serde_json::json!({"counts": {"a": "many"}}),
+            serde_json::json!({"counts": {"a": -1}}),
+            serde_json::json!({"counts": null}),
+        ] {
+            assert!(
+                validate_json_against_schema(&spec, &bad).is_err(),
+                "open must reject {bad}"
+            );
+            assert!(
+                validate_json_against_schema_strict(&spec, &bad).is_err(),
+                "strict must reject {bad}"
+            );
+        }
+        // Container values: a null list value passes, but nulls
+        // inside a present list still fail (list elements stay
+        // required — only the map value itself is optional).
+        let mut list_spec = spec.clone();
+        list_spec.columns[0].logical_type = LogicalType::Map {
+            value: Box::new(LogicalType::List {
+                element: Box::new(LogicalType::UInt64),
+            }),
+            nullable: true,
+        };
+        validate_json_against_schema_strict(
+            &list_spec,
+            &serde_json::json!({"counts": {"a": null, "b": [1, 2]}}),
+        )
+        .unwrap();
+        assert!(validate_json_against_schema_strict(
+            &list_spec,
+            &serde_json::json!({"counts": {"a": [1, null]}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn map_error_paths_quote_arbitrary_keys() {
+        // Keys containing `.`, quotes, or nothing at all stay
+        // unambiguous: bracket-quoted notation, never dot-joined.
+        let spec = TableSchema {
+            id: "m".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec {
+                name: "counts".into(),
+                logical_type: LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(LogicalType::UInt64),
+                },
+                nullable: false,
+                description: None,
+                attrs: BTreeMap::new(),
+            }],
+        };
+        for (key, expected) in [
+            ("a.b", "m.counts[\"a.b\"]"),
+            ("", "m.counts[\"\"]"),
+            ("a\"b", "m.counts[\"a\\\"b\"]"),
+            ("a b", "m.counts[\"a b\"]"),
+        ] {
+            let doc = serde_json::json!({ "counts": { key: "many" } });
+            let err = validate_json_against_schema_strict(&spec, &doc)
+                .expect_err("mistyped map value must fail");
+            assert_eq!(err.path, expected, "key {key:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn strict_map_of_tables_checks_nested_tables_not_map_keys() {
+        // Strict mode still applies *inside* map values: a `Table` value
+        // nested in a map rejects undeclared fields, while the map keys
+        // themselves are never undeclared.
+        let table = LogicalType::Table {
+            fields: vec![col("k", LogicalType::Utf8, false)],
+        };
+        let spec = TableSchema {
+            id: "m".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec {
+                name: "by_label".into(),
+                logical_type: LogicalType::Map {
+                    nullable: false,
+                    value: Box::new(table),
+                },
+                nullable: false,
+                description: None,
+                attrs: BTreeMap::new(),
+            }],
+        };
+        let clean =
+            serde_json::json!({"by_label": {"bug": {"k": "a"}, "anything else": {"k": "b"}}});
+        validate_json_against_schema_strict(&spec, &clean).unwrap();
+        let bad = serde_json::json!({"by_label": {"bug": {"k": "a", "sneaky": 1}}});
+        validate_json_against_schema(&spec, &bad).unwrap();
+        let err = validate_json_against_schema_strict(&spec, &bad)
+            .expect_err("nested extra inside a map value must fail strict");
+        assert_eq!(err.path, "m.by_label[\"bug\"].sneaky", "{err}");
+        // Map inside a nested table: map keys stay free even in strict
+        // mode, while the enclosing table stays closed-world.
+        let spec = TableSchema {
+            id: "m".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![ColumnSpec {
+                name: "sub".into(),
+                logical_type: LogicalType::Table {
+                    fields: vec![col(
+                        "counts",
+                        LogicalType::Map {
+                            nullable: false,
+                            value: Box::new(LogicalType::UInt32),
+                        },
+                        false,
+                    )],
+                },
+                nullable: false,
+                description: None,
+                attrs: BTreeMap::new(),
+            }],
+        };
+        let clean = serde_json::json!({"sub": {"counts": {"x": 1, "y z": 2}}});
+        validate_json_against_schema_strict(&spec, &clean).unwrap();
+        let bad = serde_json::json!({"sub": {"counts": {"x": 1}, "sneaky": 1}});
+        assert!(validate_json_against_schema_strict(&spec, &bad).is_err());
     }
 
     #[test]
@@ -1325,6 +1640,15 @@ mod tests {
             };
         }
         let err = check_schema_depth("t", &deep_table).expect_err("depth-17 table must fail");
+        assert!(err.message.contains("exceeds max"), "{err}");
+        let mut deep_map = LogicalType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            deep_map = LogicalType::Map {
+                nullable: false,
+                value: Box::new(deep_map),
+            };
+        }
+        let err = check_schema_depth("t", &deep_map).expect_err("depth-17 map must fail");
         assert!(err.message.contains("exceeds max"), "{err}");
         // Shallow containers pass the gate.
         check_schema_depth(

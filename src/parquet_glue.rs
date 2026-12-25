@@ -10,7 +10,7 @@
 //! * [`MetadataMap`] is implemented for
 //!   `FileMetaData`, so the footer key-value metadata can back a
 //!   [`Stamped` wrapper](crate::Stamped) validation target.
-//! * [`seal_writer_properties`](crate::parquet_glue::seal_writer_properties) builds `WriterProperties` carrying the
+//! * [`seal_writer_properties`] builds `WriterProperties` carrying the
 //!   spec's `schema_seal.*` stamp as footer key-value metadata (via
 //!   [`TableSchema::seal_metadata`]), so the stamp survives writers
 //!   that do not embed an Arrow schema at all.

@@ -5,9 +5,9 @@
 //! mismatched chains, so they live outside the happy-path suites.
 
 use schema_seal::{
-    arrow_type_name, schema_to_markdown, schema_to_svg, verify_chain, ColumnSpec, Compatibility,
-    LogicalType, SchemaMetadata, SealError, SealedFile, SigningKey, TableSchema, TrustStore,
-    Validator, MAX_NESTING_DEPTH,
+    arrow_type_name, dump_specs_to_dir, lockfile_path, schema_to_markdown, schema_to_svg,
+    verify_chain, ColumnSpec, Compatibility, LogicalType, SchemaMetadata, SealError, SealedFile,
+    SigningKey, TableSchema, TrustStore, Validator, MAX_NESTING_DEPTH,
 };
 
 fn col(name: &str, lt: LogicalType, nullable: bool) -> ColumnSpec {
@@ -29,6 +29,17 @@ fn deep_list(layers: usize) -> LogicalType {
     for _ in 0..layers {
         lt = LogicalType::List {
             element: Box::new(lt),
+        };
+    }
+    lt
+}
+
+fn deep_map(layers: usize) -> LogicalType {
+    let mut lt = LogicalType::Utf8;
+    for _ in 0..layers {
+        lt = LogicalType::Map {
+            value: Box::new(lt),
+            nullable: false,
         };
     }
     lt
@@ -196,6 +207,21 @@ fn bounded_type_labels_truncate_deep_lists() {
         "{}",
         arrow_type_name(&deep)
     );
+
+    // Maps cap the same way in both renderers: past the bound the
+    // value renders as the explicit `map(...)` / `Map(...)`
+    // placeholder instead of recursing or cutting mid-token.
+    let deep_map = deep_map(MAX_NESTING_DEPTH + 4);
+    assert!(
+        deep_map.as_str().contains("map(...)"),
+        "{}",
+        deep_map.as_str()
+    );
+    assert!(
+        arrow_type_name(&deep_map).contains("Map(...)"),
+        "{}",
+        arrow_type_name(&deep_map)
+    );
 }
 
 #[test]
@@ -260,6 +286,27 @@ fn renderers_truncate_long_labels_and_deep_lists() {
     let deep = spec("demo", "1", vec![col("t0", lt, true)]);
     let md = schema_to_markdown(&deep);
     assert!(md.contains("list(...)"), "{md}");
+}
+
+#[test]
+fn dump_specs_reports_rename_failure_without_litter() {
+    // The lockfile path already exists as a directory: the atomic
+    // sibling temp file writes fine, but the rename onto it must
+    // fail as `Io` and the temp file must be cleaned up.
+    let dir =
+        std::env::temp_dir().join(format!("schema-seal-coverage-dump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = spec("demo", "1", vec![col("a", LogicalType::Utf8, false)]);
+    std::fs::create_dir_all(lockfile_path(&dir, &s)).unwrap();
+    let err = dump_specs_to_dir(&[s], &dir).unwrap_err();
+    assert!(matches!(err, SealError::Io(_)), "expected Io, got {err}");
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1, "temp litter leaked: {entries:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

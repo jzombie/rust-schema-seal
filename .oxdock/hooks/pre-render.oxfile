@@ -1,0 +1,128 @@
+# Pre-render hook (.oxdock-render.json `hooks.pre`): regenerates every
+# generated input the templates consume:
+#   1. `assets/*.svg` via the `schema_to_svg` example (the specs
+#      live there; the committed SVGs are its output).
+#   2. `.oxdock/template/_global/values.json`: the version trio
+#      (`version`, `version_req`, `version_series`) derived from
+#      `[workspace.package] version`, so a bump there is the only
+#      edit needed.
+#   3. `.oxdock/template/readme/fragments/rendering-demo.md.tmpl`:
+#      the pre-rendered Markdown table, captured from the
+#      `rendering_demo_markdown` example's stdout and embedded in
+#      the readme template as a local fragment
+#      (`$files.local.rendering-demo`).
+#   4. `.oxdock/template/_global/render-pin.json`: bumped to the
+#      running oxdock-render release whenever it differs, so
+#      upgrading the local binary and re-rendering moves the CI
+#      pin (step 4 below). No-op when the pin already matches.
+#      Unix hosts only; Windows renders skip the bump.
+# Runs inside oxdock-render before the child assembles, so the
+# values and fragment written here are what the render reads.
+IMPORT [STD]
+# Only the non-seeded names: the engine already mirrors PATH, HOME,
+# USERPROFILE, TMPDIR, TEMP/TMP, APPDATA/LOCALAPPDATA, SystemRoot,
+# PATHEXT, etc. from the host at session start (ENV_CONTRACTS seeded
+# defaults). The workspace root is an io override the render host
+# inserts; the rest are cargo/rustup overrides the seed does not carry.
+INHERIT_ENV [
+  OXDOCK_WORKSPACE_ROOT,
+  CARGO_HOME,
+  RUSTUP_HOME,
+  CARGO_TARGET_DIR,
+  RUSTUP_TOOLCHAIN,
+  GH_TOKEN
+]
+WORKSPACE LOCAL
+WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
+
+ECHO_STDERR "pre-render hook: regenerating assets (schema_to_svg example)"
+RUN [
+  "cargo",
+  "run",
+  "--quiet",
+  "--example",
+  "schema_to_svg"
+]
+
+LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+LET $version: STRING = $manifest.workspace.package.version
+LET $split: LIST<STRING> = TEXT_SPLIT($version, "-")
+LET $stem: STRING = $split.0
+LET $plus: LIST<STRING> = TEXT_SPLIT($stem, "+")
+LET $core: STRING = $plus.0
+LET $parts: LIST<STRING> = TEXT_SPLIT($core, ".")
+IF LEN($parts) != 3 {
+  FAIL "workspace.package.version '{{ $version }}' is not a three-part version (want X.Y.Z with optional -suffix)"
+}
+LET $major: INT = INT($parts.0)
+LET $minor: INT = INT($parts.1)
+LET $patch: INT = INT($parts.2)
+LET $version_req: STRING = "{{ $major }}.{{ $minor }}"
+LET $version_series: STRING = "{{ $version_req }}.x"
+TYPE VERSION_TRIO = MAP<
+  version: STRING,
+  version_req: STRING,
+  version_series: STRING
+>
+LET $values: VERSION_TRIO = {
+  version: $version,
+  version_req: $version_req,
+  version_series: $version_series
+}
+LET $json: STRING = TO_JSON($values)
+WRITE ".oxdock/template/_global/values.json" $json
+ECHO_STDERR "pre-render hook: wrote .oxdock/template/_global/values.json"
+
+LET $md: STRING = RUN [
+  "cargo",
+  "run",
+  "--quiet",
+  "--example",
+  "rendering_demo_markdown"
+]
+WHILE TEXT_ENDS_WITH($md, "\n") {
+  $md = TEXT_TRIM_SUFFIX($md, "\n")
+}
+WRITE ".oxdock/template/readme/fragments/rendering-demo.md.tmpl" "{{ $md }}\n"
+ECHO_STDERR "pre-render hook: wrote .oxdock/template/readme/fragments/rendering-demo.md.tmpl"
+
+# Step 4: bump the CI renderer pin to the running binary's release.
+# The digest is of the extracted x86_64 Linux binary (what CI
+# installs and verifies), fetched from the release tarball; the
+# action SHA is the tag's commit, dereferenced when the tag
+# object is annotated rather than pointing straight at a commit.
+# The fetch/hash shell below is POSIX sh only (mktemp, tar,
+# sha256sum/shasum, rm), so the bump runs on Unix hosts only;
+# Windows renders skip it with a note instead of failing.
+# TODO: delete this whole step once native pin bump lands upstream
+# (https://github.com/jzombie/rust-oxdock/issues/458). Until oxfile
+# has a TODO statement (https://github.com/jzombie/rust-oxdock/issues/459),
+# print the TODO on every render so it cannot rot in this comment.
+ECHO_STDERR "TODO: render-pin bump (step 4) is a local workaround — delete it once native pin bump lands: https://github.com/jzombie/rust-oxdock/issues/458"
+LET $render_ver: STRING = RUN ["oxdock-render", "--version"]
+LET $ver_fields: LIST<STRING> = TEXT_FIELDS($render_ver)
+LET $running: STRING = $ver_fields.1
+LET $pin: MAP<ANY> = LOAD_JSON(".oxdock/template/_global/render-pin.json")
+LET $pinned: STRING = $pin.oxdock_render_version
+
+IF $pinned != "v{{ $running }}" {
+  [family:unix] {
+    LET $have_gh: STRING = RUN "command -v gh >/dev/null 2>&1 && echo yes || echo no"
+    LET $have_fields: LIST<STRING> = TEXT_FIELDS($have_gh)
+    IF $have_fields.0 != "yes" {
+      FAIL "render-pin bump to v{{ $running }} needs the gh CLI on PATH"
+    }
+    ENV OXDOCK_PIN_TAG="v{{ $running }}"
+    LET $sha: STRING = RUN 'set -eu; s=$(gh api "repos/jzombie/rust-oxdock/git/ref/tags/$OXDOCK_PIN_TAG" --jq .object.sha); t=$(gh api "repos/jzombie/rust-oxdock/git/ref/tags/$OXDOCK_PIN_TAG" --jq .object.type); if [ "$t" != commit ]; then s=$(gh api "repos/jzombie/rust-oxdock/git/tags/$s" --jq .object.sha); fi; printf %s "$s"'
+    LET $sha_fields: LIST<STRING> = TEXT_FIELDS($sha)
+    $sha = $sha_fields.0
+    LET $digest_raw: STRING = RUN 'set -eu; tmp=$(mktemp -d); gh release download "$OXDOCK_PIN_TAG" --repo jzombie/rust-oxdock --pattern "oxdock-render-x86_64-unknown-linux-musl.tar.gz" --dir "$tmp"; tar -xzf "$tmp/oxdock-render-x86_64-unknown-linux-musl.tar.gz" -C "$tmp"; if command -v sha256sum >/dev/null 2>&1; then sha256sum "$tmp/oxdock-render"; else shasum -a 256 "$tmp/oxdock-render"; fi; rm -rf "$tmp"'
+    LET $digest_fields: LIST<STRING> = TEXT_FIELDS($digest_raw)
+    LET $digest: STRING = $digest_fields.0
+    WRITE ".oxdock/template/_global/render-pin.json" "{\n  \"oxdock_render_version\": \"v{{ $running }}\",\n  \"oxdock_render_action_sha\": \"{{ $sha }}\",\n  \"oxdock_render_bin_sha256\": \"{{ $digest }}\"\n}\n"
+    ECHO_STDERR "pre-render hook: bumped render-pin.json to v{{ $running }}"
+  }
+  [family:windows] {
+    ECHO_STDERR "pre-render hook: render-pin is {{ $pinned }}, running renderer is v{{ $running }}; pin bump is Unix-only, skipping"
+  }
+}

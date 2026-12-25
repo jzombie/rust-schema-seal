@@ -1,7 +1,8 @@
 //! Print the pre-rendered Markdown table embedded in the `Schema rendering`
 //! section of `README.md`.
 //!
-//! `cargo xtask` captures this example's stdout into the local
+//! The render pre-hook (`.oxdock/hooks/pre-render.oxfile`) captures
+//! this example's stdout into the local
 //! fragment `.oxdock/template/readme/fragments/rendering-demo.md.tmpl`,
 //! which the README template embeds as `$files.local.rendering-demo`
 //! and renders live, so the table in the README is byte-for-byte
@@ -37,6 +38,15 @@ pub fn demo_spec() -> TableSchema {
                 },
                 true,
                 "Address.",
+            ),
+            ColumnSpec::new(
+                "languages",
+                LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: true,
+                },
+                true,
+                "Minutes by language.",
             ),
         ],
     }

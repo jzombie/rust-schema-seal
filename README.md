@@ -689,6 +689,19 @@ let spec = TableSchema {
             true,
             "Tags.",
         ),
+        // Homogeneous map: arbitrary string keys, one shared value
+        // type. `nullable: true` allows `null` values (keys are
+        // data, so they are always required and never rejected as
+        // undeclared, even in strict mode).
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 
@@ -697,7 +710,8 @@ let valid: serde_json::Value = serde_json::json!({
     "qty": 3,
     "cik": "0000320193",
     "address": {"street": "Main St"},
-    "tags": ["x", "y"]
+    "tags": ["x", "y"],
+    "languages": {"Rust": 120, "Go": null}
 });
 let strict = Validator::strict(&spec)?;
 let open = Validator::open(&spec)?;
@@ -730,6 +744,7 @@ struct Order {
     cik: String,
     address: Option<Address>,
     tags: Vec<String>,
+    languages: std::collections::BTreeMap<String, Option<u64>>,
 }
 let row = Order {
     id: "a1".into(),
@@ -741,6 +756,7 @@ let row = Order {
         zip: None,
     }),
     tags: vec!["x".into()],
+    languages: [("Rust".into(), Some(120)), ("Go".into(), None)].into(),
 };
 strict.validate_struct(&row)?;
 // The testing helper wraps the same strict check with panics.
@@ -1194,6 +1210,15 @@ let spec = TableSchema {
             true,
             "Address.",
         ),
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 
@@ -1205,7 +1230,7 @@ assert_eq!(Svg.name(), "svg");
 assert_eq!(Svg.extension(), "svg");
 # }
 ```
-![demo schema: ticker and shares columns plus an embedded address table](assets/rendering-demo.svg)
+![demo schema: ticker and shares columns, an embedded address table, and a languages map](assets/rendering-demo.svg)
 
 ### Markdown rendering
 
@@ -1236,6 +1261,15 @@ let spec = TableSchema {
             true,
             "Address.",
         ),
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 
@@ -1263,6 +1297,7 @@ Demo.
 | `address` | `table(street: utf8, zip: utf8)` | nullable | Address. |
 | `address`.`street` | `utf8` | nullable | Street. |
 | `address`.`zip` | `utf8` | nullable | ZIP. |
+| `languages` | `map(utf8, uint64?)` | nullable | Minutes by language. |
 
 ## CLI
 

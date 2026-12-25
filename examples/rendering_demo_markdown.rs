@@ -39,6 +39,15 @@ pub fn demo_spec() -> TableSchema {
                 true,
                 "Address.",
             ),
+            ColumnSpec::new(
+                "languages",
+                LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: true,
+                },
+                true,
+                "Minutes by language.",
+            ),
         ],
     }
 }

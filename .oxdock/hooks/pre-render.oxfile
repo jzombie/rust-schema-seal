@@ -94,6 +94,11 @@ ECHO_STDERR "pre-render hook: wrote .oxdock/template/readme/fragments/rendering-
 # The fetch/hash shell below is POSIX sh only (mktemp, tar,
 # sha256sum/shasum, rm), so the bump runs on Unix hosts only;
 # Windows renders skip it with a note instead of failing.
+# TODO: delete this whole step once native pin bump lands upstream
+# (https://github.com/jzombie/rust-oxdock/issues/458). Until oxfile
+# has a TODO statement (https://github.com/jzombie/rust-oxdock/issues/459),
+# print the TODO on every render so it cannot rot in this comment.
+ECHO_STDERR "TODO: render-pin bump (step 4) is a local workaround — delete it once native pin bump lands: https://github.com/jzombie/rust-oxdock/issues/458"
 LET $render_ver: STRING = RUN ["oxdock-render", "--version"]
 LET $ver_fields: LIST<STRING> = TEXT_FIELDS($render_ver)
 LET $running: STRING = $ver_fields.1

@@ -64,7 +64,8 @@ pub fn rolling_lockfile_path(dir: &std::path::Path, spec: &TableSchema) -> std::
 /// - `Rolling`: `<id>.schema.json` where the last `.v` segment is
 ///   not version-like. Id `user.views` writes
 ///   `user.views.schema.json` and parses back as rolling id
-///   `user.views`.
+///   `user.views`. The chain gate hard-fails on these too: it
+///   checks versioned files only (accumulate mode).
 /// - `BadVersion`: a `.v` suffix segment looks like a malformed
 ///   version: empty, starts with a digit (`01`, `1a`), or a single
 ///   character (`X`, e.g. `s.vX.schema.json`) — the chain gate

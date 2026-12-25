@@ -214,6 +214,10 @@ pub fn assert_lockfiles_match(specs: &[TableSchema], dir: &Path, rolling: bool) 
 /// ordered by version, no `Major` step between consecutive files. A
 /// breaking change must ship as a new `id`, never as a bumped version.
 /// (Vacuous with one version per id; activates when v2 lands.)
+///
+/// Accumulate mode only: a rolling `<id>.schema.json` file in `dir`
+/// is an error, not skipped — rolling keeps no history to diff, so
+/// this gate cannot check it. Drop this gate in rolling mode.
 pub fn assert_chain_compatible(dir: &Path) {
     use std::collections::BTreeMap;
     let mut by_id: BTreeMap<String, Vec<(u64, TableSchema)>> = BTreeMap::new();
@@ -226,13 +230,22 @@ pub fn assert_chain_compatible(dir: &Path) {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         // Unsigned versioned lockfiles only, via the one shared
-        // filename parser: sealed envelopes, rolling `<id>.schema.json`
-        // files, and other names are not chain files. A version-like
-        // `.v` suffix that is not a canonical version hard-fails.
+        // filename parser: sealed envelopes and other names are not
+        // chain files. A version-like `.v` suffix that is not a
+        // canonical version hard-fails. A rolling file also
+        // hard-fails: this gate is accumulate-only, and silently
+        // skipping a rolling id would pass unchecked.
         let (id, version) = match parse_lockfile_name(&name) {
             LockfileName::Versioned { id, version } => (id, version),
             LockfileName::BadVersion => {
                 panic!("non-numeric or non-canonical version in {name}")
+            }
+            LockfileName::Rolling { .. } => {
+                panic!(
+                    "rolling lockfile {name}: assert_chain_compatible needs versioned \
+                     `<id>.v<N>.schema.json` files (accumulate mode). Drop this gate in \
+                     rolling mode, or re-dump with rolling: false"
+                )
             }
             _ => continue,
         };
@@ -520,10 +533,6 @@ mod keyless_tests {
     fn chain_and_rolling_ignore_ordinary_data_json() {
         let dir = tmpdir("datajson");
         dump_specs_to_dir(&[spec("s", "1", false)], &dir, false).unwrap();
-        // A rolling id with a letter `.v` segment is valid and parses
-        // back as rolling, not as a broken version.
-        dump_specs_to_dir(&[spec("user.views", "1", false)], &dir, true).unwrap();
-        assert!(dir.join("user.views.schema.json").exists());
         // Ordinary data JSON named by id or containing `.v`.
         std::fs::write(dir.join("s.json"), "{}").unwrap();
         std::fs::write(dir.join("s.values.json"), "{}").unwrap();
@@ -535,7 +544,10 @@ mod keyless_tests {
         assert!(dir.join("s.json").exists());
         assert!(dir.join("s.values.json").exists());
 
-        // Rolling dump prunes versioned lockfiles only.
+        // Rolling dump prunes versioned lockfiles only. A rolling id
+        // with a letter `.v` segment (`user.views`) is valid here.
+        dump_specs_to_dir(&[spec("user.views", "1", false)], &dir, true).unwrap();
+        assert!(dir.join("user.views.schema.json").exists());
         dump_specs_to_dir(&[spec("s", "2", false)], &dir, true).unwrap();
         assert!(!dir.join("s.v1.schema.json").exists(), "v1 pruned");
         assert!(dir.join("s.schema.json").exists());
@@ -548,6 +560,19 @@ mod keyless_tests {
         );
         assert_lockfiles_match(&[spec("s", "2", false)], &dir, true);
         assert!(dir.join("s.json").exists(), "data JSON kept after gate");
+        // The chain gate is accumulate-only: with rolling files in
+        // the dir it errors by name instead of skipping them.
+        let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
+        let msg = bad
+            .expect_err("rolling files must fail the chain gate")
+            .downcast_ref::<String>()
+            .expect("panic message")
+            .clone();
+        assert!(msg.contains("rolling lockfile"), "{msg}");
+        assert!(
+            dir.join("s.json").exists(),
+            "data JSON kept after chain error"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

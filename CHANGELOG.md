@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - [breaking] `dump_specs_to_dir` takes a `rolling: bool` parameter. With `rolling: true` it writes the stable `<id>.schema.json` and deletes bare `<id>.v<version>.schema.json` files for dumped ids — sealed envelopes, other ids, and ordinary data JSON untouched — so a version bump rewrites the same file and diffs in place. With `rolling: false`, all version files accumulate beside each other, as before. A rolling dump carrying two versions of one id, or an id ending in a version-like `.v<tail>` suffix, is an error.
 - [breaking] `testing::assert_lockfiles_match` takes a `rolling: bool` parameter; with `rolling: true` it reads the stable `<id>.schema.json` and fails while a stale versioned bare lockfile for a gated id remains in `dir`. Duplicate specs and two rolling versions of one id fail up front, with the same rules the dump side enforces.
 - [breaking] `testing::assert_specs_committed` takes a `rolling: bool` parameter and resolves lockfile paths through the same resolver, so the commit gate works for rolling dumps (it previously always looked for `<id>.v<version>.json`).
+- [breaking] `testing::assert_chain_compatible` now fails when a rolling `<id>.schema.json` file is present in `dir`, instead of ignoring it. It checks versioned `<id>.v<N>.schema.json` files only (accumulate mode); drop it in rolling mode.
 
 ## [0.4.1] - 2026-12-25
 

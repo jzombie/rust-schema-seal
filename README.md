@@ -354,6 +354,14 @@ file in place. Old versioned files are deleted on dump. The gates
 fail if one is left behind. Paths come from
 `schema_seal::spec_lockfile_path`.
 
+> [!WARNING]
+> Do not pair rolling with `assert_chain_compatible`. That gate
+> diffs versioned files, so it belongs to accumulate mode. If you
+> call it on a rolling directory, the test run fails: the gate
+> panics on a rolling file and names it in the message. It does not
+> skip rolling files and pass. In rolling mode, drop it. Use the
+> two gates above and review the git diff.
+
 ## Signing and trust stores (optional)
 
 ### Sealing with a raw key: seal, verify, pin, persist
@@ -478,7 +486,10 @@ assert!(matches!(
 Signed lockfiles split the same way: crate-root `mint_lock` cuts
 or re-cuts a sealed file from a generator entrypoint, and
 `testing::check_lock` verifies it against the code-derived spec
-with only a `VerifyingKey` on normal runs:
+with only a `VerifyingKey` on normal runs. `mint_lock` is the
+rolling writer: it re-cuts the same file in place, after checking
+the old seal. To keep every version on disk, write each new seal
+to its own path with `seal_next` instead:
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -498,7 +509,7 @@ let dir = std::env::temp_dir().join(format!(
     "schema-seal-readme-checklock-{}",
     std::process::id()
 ));
-let path = dir.join("demo.v1.sealed.json");
+let path = dir.join("demo.sealed.json");
 
 let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
 minted.verify(&sk.verifying_key())?;

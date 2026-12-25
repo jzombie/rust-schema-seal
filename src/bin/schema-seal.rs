@@ -14,7 +14,11 @@ use schema_seal::{SchemaMetadata, SealedFile, TableSchema, TrustStore};
 use std::path::Path;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    help_template = "{before-help}{name} {version}\n{about}\n\n{usage-heading} {usage}\n\n{all-args}{after-help}"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

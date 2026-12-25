@@ -40,12 +40,12 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 
 ```toml
 [dependencies]
-schema-seal = "0.4"
+schema-seal = "0.5"
 # Optional Arrow schema conversion and validation (`arrow` feature):
-# schema-seal = { version = "0.4", features = ["arrow"] }
+# schema-seal = { version = "0.5", features = ["arrow"] }
 # Optional Arrow batch construction and validation (`arrow-array` feature,
 # implies `arrow`):
-# schema-seal = { version = "0.4", features = ["arrow-array"] }
+# schema-seal = { version = "0.5", features = ["arrow-array"] }
 ```
 
 Sealing needs no extra key crate: key types are re-exported as
@@ -253,7 +253,7 @@ readers may not read new rows (the nullable-relaxation case), so a
 
 ## Keyless drift locking (no keys, no signatures)
 
-Code is the source of truth and `schemas/<id>.v<version>.json` is the
+Code is the source of truth and `schemas/<id>.v<version>.schema.json` (or the rolling `schemas/<id>.schema.json`) is the
 lock. Dump specs to lockfiles, check a compiled spec against lockfile
 JSON at startup, and gate every test run:
 
@@ -282,7 +282,7 @@ let dir = std::env::temp_dir().join(format!(
     std::process::id()
 ));
 let _ = std::fs::remove_dir_all(&dir);
-dump_specs_to_dir(&[spec.clone(), v2.clone()], &dir).expect("dump");
+dump_specs_to_dir(&[spec.clone(), v2.clone()], &dir, false).expect("dump");
 
 // Startup check: compiled spec vs committed lockfile JSON.
 let lock_text = std::fs::read_to_string(lockfile_path(&dir, &spec))?;
@@ -300,9 +300,9 @@ assert!(matches!(
 // lockfiles are committed. The committed check takes a repo root and the
 // lockfile subdir (for example `Path::new(".")` and `"schemas"`); here
 // the temp dir is not a git worktree, so it skips cleanly by design.
-assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir);
+assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir, false);
 assert_chain_compatible(&dir);
-assert_specs_committed(&[spec.clone()], &dir, ".");
+assert_specs_committed(&[spec.clone()], &dir, ".", false);
 
 let _ = std::fs::remove_dir_all(&dir);
 # Ok(())
@@ -326,14 +326,14 @@ over the dumped files; pair the generator with
 // In the downstream crate's xtask / example / generator binary:
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = Path::new("schemas");
-    schema_seal::dump_specs_to_dir(&[my_spec()], dir)?;
+    schema_seal::dump_specs_to_dir(&[my_spec()], dir, false)?;
     Ok(())
 }
 
 #[test]
 fn schema_matches_committed() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
-    schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir);
+    schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir, false);
 }
 ```
 
@@ -346,6 +346,21 @@ entrypoint (see below);
 the `schema-seal` CLI binary seals and verifies already-serialized
 files on disk. No environment variables are involved in any of
 them — writing happens exactly when a generator entrypoint runs.
+
+**Rolling dumps.** Pass `rolling: true` to the dump and to both
+gates. That keeps one stable file, `schemas/<id>.schema.json`,
+instead of one file per version. A version bump then edits that
+file in place. Old versioned files are deleted on dump. The gates
+fail if one is left behind. Paths come from
+`schema_seal::spec_lockfile_path`.
+
+> [!WARNING]
+> Do not pair rolling with `assert_chain_compatible`. That gate
+> diffs versioned files, so it belongs to accumulate mode. If you
+> call it on a rolling directory, the test run fails: the gate
+> panics on a rolling file and names it in the message. It does not
+> skip rolling files and pass. In rolling mode, drop it. Use the
+> two gates above and review the git diff.
 
 ## Signing and trust stores (optional)
 
@@ -471,7 +486,10 @@ assert!(matches!(
 Signed lockfiles split the same way: crate-root `mint_lock` cuts
 or re-cuts a sealed file from a generator entrypoint, and
 `testing::check_lock` verifies it against the code-derived spec
-with only a `VerifyingKey` on normal runs:
+with only a `VerifyingKey` on normal runs. `mint_lock` is the
+rolling writer: it re-cuts the same file in place, after checking
+the old seal. To keep every version on disk, write each new seal
+to its own path with `seal_next` instead:
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -491,7 +509,7 @@ let dir = std::env::temp_dir().join(format!(
     "schema-seal-readme-checklock-{}",
     std::process::id()
 ));
-let path = dir.join("demo.v1.sealed.json");
+let path = dir.join("demo.sealed.json");
 
 let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
 minted.verify(&sk.verifying_key())?;

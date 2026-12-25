@@ -73,6 +73,10 @@ pub mod testing;
 pub mod validate;
 pub use validate::{DefaultMapper, StampPolicy, Validate, ValidationMode, Validator};
 
+mod resolver;
+use resolver::{is_stale_rolling_lockfile, spec_set_error};
+pub use resolver::{lockfile_path, rolling_lockfile_path, spec_lockfile_path};
+
 // ── Optional Arrow mapping (default-off `arrow` feature) ─────────────────────
 // The shared `LogicalType -> arrow-schema` converter. Kept in its own module
 // (and behind a feature) so the core stays `arrow-rs`-free; see the module
@@ -519,7 +523,7 @@ impl TableSchema {
     }
 
     /// Verify this compiled spec against a committed lockfile's JSON: the
-    /// bare-`TableSchema` `schemas/<id>.v<version>.json` form (keyless drift
+    /// bare-`TableSchema` `schemas/<id>.v<version>.schema.json` form (keyless drift
     /// locking, no signature). Fingerprint equality covers `id`, `version`,
     /// and every column, since the canonical bytes include all of them.
     /// Unparseable JSON is [`SealError::InvalidSchema`]; a fingerprint
@@ -557,76 +561,75 @@ impl TableSchema {
 
 // ── Spec lockfile writing (downstream generator entrypoints) ─────────────────
 
-/// Lockfile path for one spec inside `dir`: `<dir>/<id>.v<version>.json`.
-pub fn lockfile_path(dir: &std::path::Path, spec: &TableSchema) -> std::path::PathBuf {
-    dir.join(format!("{}.v{}.json", spec.id, spec.version))
-}
-
-/// Write `specs` as pretty `<id>.v<version>.json` files into `dir`
-/// (plus trailing newline): the unconditional writer downstream
-/// projects call from an `xtask`, example, or generator binary (or
-/// an explicitly invoked test) to materialize in-code `TableSchema`
-/// values as committed lockfiles.
+/// Write each spec in `specs` to its lockfile path in `dir`
+/// ([`spec_lockfile_path`], selected by `rolling` below) as pretty
+/// JSON with a trailing newline, creating `dir` if needed.
 ///
-/// This lives at the crate root, not in [`testing`], because it is
-/// ordinary serialization + file writing, not a test assertion. The
-/// `schema-seal` CLI binary cannot do this job: it operates only on
-/// serialized files already on disk and cannot compile or evaluate
-/// downstream Rust code. Read-only test gates over the dumped files
-/// live in [`testing`].
-/// Whether `s` is a strict portable filename segment: non-empty,
-/// ASCII alphanumeric plus `_`, `-`, `.`, with no leading/trailing
-/// `.` and no `..`. Excluding `:` and control bytes keeps the
-/// segment from escaping `dir` on Windows (`C:` drive prefixes,
-/// NTFS alternate data streams), not just on POSIX.
-fn is_portable_segment(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && !s.contains("..")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
-
-pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &std::path::Path) -> Result<(), SealError> {
+/// Call this from a generator (`xtask`, example, or binary) to turn
+/// in-code specs into files you commit. The CLI cannot do this job:
+/// it only reads files already on disk.
+///
+/// `rolling` controls the filename and old versions of the same id:
+///
+/// - `false`: write `<id>.v<version>.schema.json`; old version files stay
+///   in `dir` beside the new one (the accumulate/chain mode).
+/// - `true`: write the stable `<id>.schema.json` ([`rolling_lockfile_path`]
+///   — no version in the name, so a bump rewrites the same file and
+///   diffs in place), and delete any bare `<id>.v<version>.schema.json`
+///   files for dumped ids, leaving only the rolling file per id.
+///   Sealed (`*.sealed.json`) files and other ids are not touched.
+///   Passing two versions of one id is an error in this mode (they
+///   would overwrite the same rolling file).
+pub fn dump_specs_to_dir(
+    specs: &[TableSchema],
+    dir: &std::path::Path,
+    rolling: bool,
+) -> Result<(), SealError> {
     // Validate everything before writing anything: unsealable specs
     // (empty columns, over-depth, bad decimals, reserved custom
-    // names, non-canonical versions) and path-traversal segments in
-    // `id`/`version` must never reach the filesystem.
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // names, non-canonical versions) and all filename rules
+    // (portable segments, single-segment names, duplicates, rolling
+    // collisions) must never reach the filesystem with a bad spec.
+    // The filename rules come from the shared spec-set validator
+    // the testing gates also use.
+    if let Some(msg) = spec_set_error(specs, rolling) {
+        return Err(SealError::InvalidSchema(msg));
+    }
     for spec in specs {
         validate_schema(spec)?;
-        if !is_portable_segment(&spec.id) || !is_portable_segment(&spec.version) {
-            return Err(SealError::InvalidSchema(format!(
-                "spec `{}`: id/version must be portable filename segments \
-                 (ASCII alphanumeric, `_`, `-`, `.`; no leading/trailing `.` or `..`)",
-                spec.id
-            )));
-        }
-        let file_name = format!("{}.v{}.json", spec.id, spec.version);
-        let mut components = std::path::Path::new(&file_name).components();
-        let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
-            && components.next().is_none();
-        if !single_normal {
-            return Err(SealError::InvalidSchema(format!(
-                "spec `{}`: lockfile name `{file_name}` is not a single path segment",
-                spec.id
-            )));
-        }
-        if !seen.insert((spec.id.clone(), spec.version.clone())) {
-            return Err(SealError::InvalidSchema(format!(
-                "duplicate spec `{} v{}`: lockfiles must not clobber each other",
-                spec.id, spec.version
-            )));
-        }
     }
     std::fs::create_dir_all(dir).map_err(|e| SealError::Io(format!("{}: {e}", dir.display())))?;
     for spec in specs {
-        let path = lockfile_path(dir, spec);
+        let path = spec_lockfile_path(dir, spec, rolling);
         let mut pretty = serde_json::to_string_pretty(spec)
             .map_err(|e| SealError::InvalidSchema(format!("{}: {e}", spec.id)))?;
         pretty.push('\n');
         write_file_atomically(&path, &pretty)?;
+    }
+    if rolling {
+        // Prune versioned bare lockfiles for the dumped ids: any
+        // `<id>.v<version>.schema.json` still in `dir` goes (the stable
+        // `<id>.schema.json` just written replaces them all). Sealed
+        // envelopes (`*.sealed.json`), other ids' files, and
+        // anything that is not a bare versioned lockfile stay put.
+        let entries =
+            std::fs::read_dir(dir).map_err(|e| SealError::Io(format!("{}: {e}", dir.display())))?;
+        let dumped: std::collections::HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+        for entry in entries {
+            let entry = entry.map_err(|e| SealError::Io(format!("{}: {e}", e)))?;
+            if !entry
+                .file_type()
+                .map_err(|e| SealError::Io(format!("{}: {e}", entry.path().display())))?
+                .is_file()
+            {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_stale_rolling_lockfile(&name, &dumped) {
+                std::fs::remove_file(entry.path())
+                    .map_err(|e| SealError::Io(format!("{}: {e}", entry.path().display())))?;
+            }
+        }
     }
     Ok(())
 }

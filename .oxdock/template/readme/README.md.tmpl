@@ -262,7 +262,7 @@ let dir = std::env::temp_dir().join(format!(
     std::process::id()
 ));
 let _ = std::fs::remove_dir_all(&dir);
-dump_specs_to_dir(&[spec.clone(), v2.clone()], &dir).expect("dump");
+dump_specs_to_dir(&[spec.clone(), v2.clone()], &dir, false).expect("dump");
 
 // Startup check: compiled spec vs committed lockfile JSON.
 let lock_text = std::fs::read_to_string(lockfile_path(&dir, &spec))?;
@@ -280,7 +280,7 @@ assert!(matches!(
 // lockfiles are committed. The committed check takes a repo root and the
 // lockfile subdir (for example `Path::new(".")` and `"schemas"`); here
 // the temp dir is not a git worktree, so it skips cleanly by design.
-assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir);
+assert_lockfiles_match(&[spec.clone(), v2.clone()], &dir, false);
 assert_chain_compatible(&dir);
 assert_specs_committed(&[spec.clone()], &dir, ".");
 
@@ -306,14 +306,14 @@ over the dumped files; pair the generator with
 // In the downstream crate's xtask / example / generator binary:
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = Path::new("schemas");
-    schema_seal::dump_specs_to_dir(&[my_spec()], dir)?;
+    schema_seal::dump_specs_to_dir(&[my_spec()], dir, false)?;
     Ok(())
 }
 
 #[test]
 fn schema_matches_committed() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
-    schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir);
+    schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir, false);
 }
 ```
 

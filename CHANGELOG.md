@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-25
+
+### Changed
+
+- [breaking] `dump_specs_to_dir` takes a `rolling: bool` parameter. With `rolling: true`, a dump additionally deletes superseded bare `<id>.v<older>.json` files for dumped ids (sealed envelopes and other ids untouched), leaving only the current file per id. With `rolling: false`, all version files accumulate beside each other, as before. A rolling dump carrying two versions of one id is an error.
+- [breaking] `testing::assert_lockfiles_match` takes a `rolling: bool` parameter; with `rolling: true` it fails while a stale `<id>.v<older>.json` file for a dumped id remains in `dir`.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed

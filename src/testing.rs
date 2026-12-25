@@ -48,7 +48,7 @@
 //! // In the downstream crate's xtask / example / generator binary:
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let dir = Path::new("schemas");
-//!     schema_seal::dump_specs_to_dir(&[my_spec()], dir)?;
+//!     schema_seal::dump_specs_to_dir(&[my_spec()], dir, false)?;
 //!     Ok(())
 //! }
 //! ```
@@ -61,7 +61,7 @@
 //! #[test]
 //! fn schema_matches_committed() {
 //!     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
-//!     schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir);
+//!     schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir, false);
 //! }
 //! ```
 //!
@@ -136,7 +136,15 @@ fn is_canonical_version_str(s: &str) -> bool {
 /// A missing file is a hard failure (dump it via crate-root
 /// [`crate::dump_specs_to_dir`] from a generator entrypoint, then
 /// commit it).
-pub fn assert_lockfiles_match(specs: &[TableSchema], dir: &Path) {
+///
+/// `rolling` mirrors the dump side: with `true`, a bare lockfile
+/// for one of `specs`' ids at any other version still sitting in
+/// `dir` is a hard failure too — rolling dumps prune those, so a
+/// survivor means the generator was not re-run (or the stale file
+/// was added back by hand). With `false`, other versions beside
+/// the current file are fine (the accumulate/chain mode
+/// [`assert_chain_compatible`] gates).
+pub fn assert_lockfiles_match(specs: &[TableSchema], dir: &Path, rolling: bool) {
     for spec in specs {
         let path = lockfile_path(dir, spec);
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
@@ -155,6 +163,45 @@ pub fn assert_lockfiles_match(specs: &[TableSchema], dir: &Path) {
             spec.version,
             spec.version
         );
+    }
+    if rolling {
+        // Rolling mode holds exactly one bare lockfile per id: the
+        // current spec's. A same-id file at any other version is
+        // stale — the rolling dump should have pruned it. Sealed
+        // envelopes and other ids' files are not this gate's business.
+        let current: std::collections::HashMap<&str, &str> = specs
+            .iter()
+            .map(|s| (s.id.as_str(), s.version.as_str()))
+            .collect();
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|_| panic!("read {} (no lockfiles?)", dir.display()));
+        for entry in entries {
+            let entry = entry.expect("dir entry");
+            if !entry.file_type().expect("dir entry file type").is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".sealed.json") {
+                continue;
+            }
+            let Some(rest) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let Some((id, version)) = rest.rsplit_once(".v") else {
+                continue;
+            };
+            if !is_canonical_version_str(version) {
+                continue;
+            }
+            if let Some(kept) = current.get(id) {
+                if *kept != version {
+                    panic!(
+                        "stale rolling lockfile {name}: only `{id}.v{kept}.json` \
+                         should remain (re-run the generator with rolling: true)"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -382,25 +429,89 @@ mod keyless_tests {
     fn lockfiles_match_and_dump_roundtrip() {
         let dir = tmpdir("match");
         let specs = vec![spec("s", "1", false)];
-        dump_specs_to_dir(&specs, &dir).unwrap();
-        assert_lockfiles_match(&specs, &dir);
+        dump_specs_to_dir(&specs, &dir, false).unwrap();
+        assert_lockfiles_match(&specs, &dir, false);
         assert_chain_compatible(&dir);
         // In-place rewrite fails.
         let mut v2 = spec("s", "1", false);
         v2.columns[0].nullable = true;
-        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&[v2], &dir));
+        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&[v2], &dir, false));
         assert!(bad.is_err(), "in-place rewrite must fail");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
+    fn rolling_dump_prunes_superseded_and_assert_enforces() {
+        let dir = tmpdir("rolling");
+        let v1 = spec("s", "1", false);
+        let v2 = spec("s", "2", false);
+        // Accumulate first: both version files beside each other,
+        // and the rolling assert (not the accumulating one) is the
+        // gate that objects to the stale v1.
+        dump_specs_to_dir(&[v1], &dir, false).unwrap();
+        dump_specs_to_dir(std::slice::from_ref(&v2), &dir, false).unwrap();
+        assert!(dir.join("s.v1.json").exists());
+        assert_lockfiles_match(std::slice::from_ref(&v2), &dir, false);
+        let bad = std::panic::catch_unwind(|| {
+            assert_lockfiles_match(std::slice::from_ref(&v2), &dir, true)
+        });
+        assert!(bad.is_err(), "stale v1 file must fail the rolling gate");
+
+        // Neighbours rolling must never touch: a sealed envelope
+        // for the same id/version line, another id's lockfile, and a
+        // same-id file whose `.v` suffix is not a version.
+        std::fs::write(dir.join("s.v1.sealed.json"), "{}").unwrap();
+        std::fs::write(dir.join("other.v9.json"), "{}").unwrap();
+        std::fs::write(dir.join("s.values.json"), "{}").unwrap();
+
+        // Rolling dump of v2 prunes the superseded bare v1 only.
+        dump_specs_to_dir(std::slice::from_ref(&v2), &dir, true).unwrap();
+        assert!(!dir.join("s.v1.json").exists(), "superseded v1 pruned");
+        assert!(dir.join("s.v2.json").exists());
+        assert!(dir.join("s.v1.sealed.json").exists(), "sealed file kept");
+        assert!(dir.join("other.v9.json").exists(), "other id kept");
+        assert!(
+            dir.join("s.values.json").exists(),
+            "non-version .v file kept after dump"
+        );
+        assert_lockfiles_match(&[v2], &dir, true);
+        assert!(
+            dir.join("s.values.json").exists(),
+            "non-version .v file kept after assert"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_dump_rejects_two_versions_of_one_id() {
+        let dir = tmpdir("rollingdup");
+        let err = dump_specs_to_dir(&[spec("s", "1", false), spec("s", "2", false)], &dir, true);
+        assert!(err.is_err(), "rolling dump of v1+v2 must fail");
+        assert!(
+            !dir.join("s.v1.json").exists() && !dir.join("s.v2.json").exists(),
+            "rejected dump writes nothing"
+        );
+        // The same pair is fine when accumulating.
+        let dir2 = tmpdir("rollingdupok");
+        dump_specs_to_dir(
+            &[spec("s", "1", false), spec("s", "2", false)],
+            &dir2,
+            false,
+        )
+        .unwrap();
+        assert!(dir2.join("s.v1.json").exists() && dir2.join("s.v2.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
     fn chain_rejects_major_step() {
         let dir = tmpdir("chain");
-        dump_specs_to_dir(&[spec("s", "1", false)], &dir).unwrap();
+        dump_specs_to_dir(&[spec("s", "1", false)], &dir, false).unwrap();
         let mut v2 = spec("s", "2", false);
         // Valid shape (dump validates), breaking diff: `a` removed.
         v2.columns = vec![ColumnSpec::new("b", LogicalType::Utf8, false, "B.")];
-        dump_specs_to_dir(&[v2], &dir).unwrap();
+        dump_specs_to_dir(&[v2], &dir, false).unwrap();
         let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
         assert!(bad.is_err(), "removed column across versions must fail");
         let _ = std::fs::remove_dir_all(&dir);
@@ -409,7 +520,7 @@ mod keyless_tests {
     #[test]
     fn chain_skips_non_lockfiles() {
         let dir = tmpdir("skip");
-        dump_specs_to_dir(&[spec("s", "1", false)], &dir).unwrap();
+        dump_specs_to_dir(&[spec("s", "1", false)], &dir, false).unwrap();
         // `*.sealed.json` envelopes, extensionless notes, and files without
         // a `.v` version tag are not lockfiles and must be ignored.
         std::fs::write(dir.join("s.v1.sealed.json"), "{}").unwrap();
@@ -510,15 +621,15 @@ mod keyless_tests {
 
         // dump validates before writing: non-canonical version and
         // path-traversal ids are rejected and write nothing.
-        assert!(dump_specs_to_dir(&[spec("s", "01", false)], &dir).is_err());
+        assert!(dump_specs_to_dir(&[spec("s", "01", false)], &dir, false).is_err());
         let traversal = spec("../evil", "1", false);
-        assert!(dump_specs_to_dir(&[traversal], &dir).is_err());
+        assert!(dump_specs_to_dir(&[traversal], &dir, false).is_err());
         // Windows escapes (`:` drive prefix / ADS) are rejected too.
-        assert!(dump_specs_to_dir(&[spec("C:evil", "1", false)], &dir).is_err());
-        assert!(dump_specs_to_dir(&[spec("foo:bar", "1", false)], &dir).is_err());
+        assert!(dump_specs_to_dir(&[spec("C:evil", "1", false)], &dir, false).is_err());
+        assert!(dump_specs_to_dir(&[spec("foo:bar", "1", false)], &dir, false).is_err());
         // Duplicate (id, version) pairs must not clobber each other.
         let dup = spec("s", "1", false);
-        assert!(dump_specs_to_dir(&[dup.clone(), dup], &dir).is_err());
+        assert!(dump_specs_to_dir(&[dup.clone(), dup], &dir, false).is_err());
         assert!(
             !dir.parent().unwrap().join("evil.v1.json").exists(),
             "traversal must not escape the dump dir"
@@ -601,11 +712,11 @@ mod keyless_tests {
     fn lockfiles_match_rejects_missing_and_garbage() {
         let dir = tmpdir("matchfail");
         let specs = vec![spec("s", "1", false)];
-        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&specs, &dir));
+        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&specs, &dir, false));
         assert!(bad.is_err(), "missing lockfile must fail");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("s.v1.json"), "{not json}\n").unwrap();
-        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&specs, &dir));
+        let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&specs, &dir, false));
         assert!(bad.is_err(), "unparsable lockfile must fail");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -734,7 +845,7 @@ mod keyless_tests {
         let ignored = outer.join("ignored");
         std::fs::create_dir_all(&ignored).unwrap();
         let specs = vec![spec("s", "1", false)];
-        dump_specs_to_dir(&specs, &ignored).unwrap();
+        dump_specs_to_dir(&specs, &ignored, false).unwrap();
         assert_specs_committed(&specs, &ignored, ".");
         let _ = std::fs::remove_dir_all(&outer);
     }
@@ -800,7 +911,7 @@ mod keyless_tests {
         // skip, never fail. `assert_specs_committed` returns normally.
         let dir = tmpdir("nogit");
         let specs = vec![spec("s", "1", false)];
-        dump_specs_to_dir(&specs, &dir).unwrap();
+        dump_specs_to_dir(&specs, &dir, false).unwrap();
         assert_specs_committed(&specs, &dir, ".");
         // Bogus paths fail closed: they never count as "no worktree".
         let missing = dir.join("does-not-exist");
@@ -828,7 +939,7 @@ mod keyless_tests {
         let packaged = outer.join("target").join("package").join("demo-0.2.1");
         std::fs::create_dir_all(&packaged).unwrap();
         std::fs::write(packaged.join(".cargo_vcs_info.json"), "{}").unwrap();
-        dump_specs_to_dir(&specs, &packaged).unwrap();
+        dump_specs_to_dir(&specs, &packaged, false).unwrap();
         assert_specs_committed(&specs, &packaged, ".");
         let _ = std::fs::remove_dir_all(&outer);
     }
@@ -864,7 +975,7 @@ mod keyless_tests {
         run(&["config", "user.name", "test"]);
         let specs = vec![spec("s", "1", false)];
         let subdir = "schemas";
-        dump_specs_to_dir(&specs, &dir.join(subdir)).unwrap();
+        dump_specs_to_dir(&specs, &dir.join(subdir), false).unwrap();
         run(&["add", "."]);
         // `-c commit.gpgsign=false` plus `--no-verify`: host-global signing
         // config and hooks must never break this hermetic repo.

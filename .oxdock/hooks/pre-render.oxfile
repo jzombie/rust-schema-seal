@@ -30,7 +30,8 @@ INHERIT_ENV [
   RUSTUP_HOME,
   CARGO_TARGET_DIR,
   RUSTUP_TOOLCHAIN,
-  GH_TOKEN
+  GH_TOKEN,
+  GITHUB_TOKEN
 ]
 WORKSPACE LOCAL
 WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
@@ -104,6 +105,11 @@ LET $ver_fields: LIST<STRING> = TEXT_FIELDS($render_ver)
 LET $running: STRING = $ver_fields.1
 LET $pin: MAP<ANY> = LOAD_JSON(".oxdock/template/_global/render-pin.json")
 LET $pinned: STRING = $pin.oxdock_render_version
+TYPE RENDER_PIN = MAP<
+  oxdock_render_version: STRING,
+  oxdock_render_action_sha: STRING,
+  oxdock_render_bin_sha256: STRING
+>
 
 IF $pinned != "v{{ $running }}" {
   [family:unix] {
@@ -113,13 +119,25 @@ IF $pinned != "v{{ $running }}" {
       FAIL "render-pin bump to v{{ $running }} needs the gh CLI on PATH"
     }
     ENV OXDOCK_PIN_TAG="v{{ $running }}"
-    LET $sha: STRING = RUN 'set -eu; s=$(gh api "repos/jzombie/rust-oxdock/git/ref/tags/$OXDOCK_PIN_TAG" --jq .object.sha); t=$(gh api "repos/jzombie/rust-oxdock/git/ref/tags/$OXDOCK_PIN_TAG" --jq .object.type); if [ "$t" != commit ]; then s=$(gh api "repos/jzombie/rust-oxdock/git/tags/$s" --jq .object.sha); fi; printf %s "$s"'
+    LET $sha: STRING = RUN 'set -eu; set -- $(gh api "repos/jzombie/rust-oxdock/git/ref/tags/$OXDOCK_PIN_TAG" --jq "[.object.sha, .object.type] | @tsv"); s=$1; t=$2; if [ "$t" != commit ]; then s=$(gh api "repos/jzombie/rust-oxdock/git/tags/$s" --jq .object.sha); fi; printf %s "$s"'
     LET $sha_fields: LIST<STRING> = TEXT_FIELDS($sha)
     $sha = $sha_fields.0
-    LET $digest_raw: STRING = RUN 'set -eu; tmp=$(mktemp -d); gh release download "$OXDOCK_PIN_TAG" --repo jzombie/rust-oxdock --pattern "oxdock-render-x86_64-unknown-linux-musl.tar.gz" --dir "$tmp"; tar -xzf "$tmp/oxdock-render-x86_64-unknown-linux-musl.tar.gz" -C "$tmp"; if command -v sha256sum >/dev/null 2>&1; then sha256sum "$tmp/oxdock-render"; else shasum -a 256 "$tmp/oxdock-render"; fi; rm -rf "$tmp"'
+    LET $digest_raw: STRING = RUN 'set -eu; tmp=$(mktemp -d); cleanup() { rm -rf "$tmp"; }; trap cleanup EXIT; gh release download "$OXDOCK_PIN_TAG" --repo jzombie/rust-oxdock --pattern "oxdock-render-x86_64-unknown-linux-musl.tar.gz" --dir "$tmp"; tar -xzf "$tmp/oxdock-render-x86_64-unknown-linux-musl.tar.gz" -C "$tmp"; if command -v sha256sum >/dev/null 2>&1; then sha256sum "$tmp/oxdock-render"; else shasum -a 256 "$tmp/oxdock-render"; fi; rm -rf "$tmp"'
     LET $digest_fields: LIST<STRING> = TEXT_FIELDS($digest_raw)
     LET $digest: STRING = $digest_fields.0
-    WRITE ".oxdock/template/_global/render-pin.json" "{\n  \"oxdock_render_version\": \"v{{ $running }}\",\n  \"oxdock_render_action_sha\": \"{{ $sha }}\",\n  \"oxdock_render_bin_sha256\": \"{{ $digest }}\"\n}\n"
+    IF !TEXT_MATCH($sha, "^[0-9a-f]{40}$") {
+      FAIL "render-pin bump: action sha '{{ $sha }}' is not 40 lowercase hex chars"
+    }
+    IF !TEXT_MATCH($digest, "^[0-9a-f]{64}$") {
+      FAIL "render-pin bump: binary digest '{{ $digest }}' is not 64 lowercase hex chars"
+    }
+    LET $pin_out: RENDER_PIN = {
+      oxdock_render_version: "v{{ $running }}",
+      oxdock_render_action_sha: $sha,
+      oxdock_render_bin_sha256: $digest
+    }
+    LET $pin_json: STRING = TO_JSON($pin_out)
+    WRITE ".oxdock/template/_global/render-pin.json" "{{ $pin_json }}\n"
     ECHO_STDERR "pre-render hook: bumped render-pin.json to v{{ $running }}"
   }
   [family:windows] {

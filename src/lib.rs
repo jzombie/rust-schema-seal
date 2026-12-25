@@ -562,23 +562,13 @@ pub fn lockfile_path(dir: &std::path::Path, spec: &TableSchema) -> std::path::Pa
     dir.join(format!("{}.v{}.json", spec.id, spec.version))
 }
 
-/// Write `specs` as pretty `<id>.v<version>.json` files into `dir`
-/// (plus trailing newline): the unconditional writer downstream
-/// projects call from an `xtask`, example, or generator binary (or
-/// an explicitly invoked test) to materialize in-code `TableSchema`
-/// values as committed lockfiles.
+/// True if `s` is safe to use as one part of a lockfile name.
 ///
-/// This lives at the crate root, not in [`testing`], because it is
-/// ordinary serialization + file writing, not a test assertion. The
-/// `schema-seal` CLI binary cannot do this job: it operates only on
-/// serialized files already on disk and cannot compile or evaluate
-/// downstream Rust code. Read-only test gates over the dumped files
-/// live in [`testing`].
-/// Whether `s` is a strict portable filename segment: non-empty,
-/// ASCII alphanumeric plus `_`, `-`, `.`, with no leading/trailing
-/// `.` and no `..`. Excluding `:` and control bytes keeps the
-/// segment from escaping `dir` on Windows (`C:` drive prefixes,
-/// NTFS alternate data streams), not just on POSIX.
+/// Safe means: not empty, only ASCII letters/digits and `_`, `-`, `.`,
+/// with no leading/trailing `.` and no `..`. Rejecting `:` and other
+/// characters stops a crafted id or version from escaping `dir` on
+/// Windows (drive prefixes, NTFS alternate data streams) as well as
+/// on POSIX.
 fn is_portable_segment(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('.')
@@ -588,12 +578,36 @@ fn is_portable_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &std::path::Path) -> Result<(), SealError> {
+/// Write each spec in `specs` to `dir/<id>.v<version>.json` as pretty
+/// JSON with a trailing newline, creating `dir` if needed.
+///
+/// Call this from a generator (`xtask`, example, or binary) to turn
+/// in-code specs into files you commit. The CLI cannot do this job:
+/// it only reads files already on disk.
+///
+/// `rolling` controls old versions of the same id:
+///
+/// - `false`: old `<id>.v<older>.json` files stay in `dir` beside
+///   the new one.
+/// - `true`: after writing, delete bare lockfiles for a dumped id at
+///   any other version, leaving only the current file per id. Sealed
+///   (`*.sealed.json`) files and other ids are not touched. Passing
+///   two versions of one id is an error in this mode.
+pub fn dump_specs_to_dir(
+    specs: &[TableSchema],
+    dir: &std::path::Path,
+    rolling: bool,
+) -> Result<(), SealError> {
     // Validate everything before writing anything: unsealable specs
     // (empty columns, over-depth, bad decimals, reserved custom
     // names, non-canonical versions) and path-traversal segments in
     // `id`/`version` must never reach the filesystem.
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // Current version per id in this dump. Rolling pruning keeps
+    // exactly these files per id; an id carried at two versions in
+    // one rolling dump would prune against itself, so it is
+    // rejected in validation below.
+    let mut current: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for spec in specs {
         validate_schema(spec)?;
         if !is_portable_segment(&spec.id) || !is_portable_segment(&spec.version) {
@@ -619,6 +633,17 @@ pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &std::path::Path) -> Result
                 spec.id, spec.version
             )));
         }
+        if rolling {
+            let previous = current.insert(spec.id.as_str(), spec.version.as_str());
+            if previous.is_some_and(|previous| previous != spec.version) {
+                let previous = previous.unwrap();
+                return Err(SealError::InvalidSchema(format!(
+                    "rolling dump carries two versions of `{}` (v{previous} and v{}): \
+                     dump the current version only, or use rolling: false to accumulate",
+                    spec.id, spec.version
+                )));
+            }
+        }
     }
     std::fs::create_dir_all(dir).map_err(|e| SealError::Io(format!("{}: {e}", dir.display())))?;
     for spec in specs {
@@ -627,6 +652,41 @@ pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &std::path::Path) -> Result
             .map_err(|e| SealError::InvalidSchema(format!("{}: {e}", spec.id)))?;
         pretty.push('\n');
         write_file_atomically(&path, &pretty)?;
+    }
+    if rolling {
+        // Prune superseded bare lockfiles for the dumped ids: any
+        // `<id>.v<other version>.json` still in `dir` goes. Sealed
+        // envelopes (`*.sealed.json`), other ids' files, and
+        // anything that is not a bare versioned lockfile stay put.
+        let entries =
+            std::fs::read_dir(dir).map_err(|e| SealError::Io(format!("{}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| SealError::Io(format!("{}: {e}", e)))?;
+            if !entry
+                .file_type()
+                .map_err(|e| SealError::Io(format!("{}: {e}", entry.path().display())))?
+                .is_file()
+            {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".sealed.json") {
+                continue;
+            }
+            let Some(rest) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let Some((id, version)) = rest.rsplit_once(".v") else {
+                continue;
+            };
+            if !is_canonical_version(version) {
+                continue;
+            }
+            if current.get(id).is_some_and(|kept| *kept != version) {
+                std::fs::remove_file(entry.path())
+                    .map_err(|e| SealError::Io(format!("{}: {e}", entry.path().display())))?;
+            }
+        }
     }
     Ok(())
 }

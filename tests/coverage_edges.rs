@@ -299,7 +299,7 @@ fn dump_specs_reports_rename_failure_without_litter() {
     std::fs::create_dir_all(&dir).unwrap();
     let s = spec("demo", "1", vec![col("a", LogicalType::Utf8, false)]);
     std::fs::create_dir_all(lockfile_path(&dir, &s)).unwrap();
-    let err = dump_specs_to_dir(&[s], &dir).unwrap_err();
+    let err = dump_specs_to_dir(&[s], &dir, false).unwrap_err();
     assert!(matches!(err, SealError::Io(_)), "expected Io, got {err}");
     let entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()

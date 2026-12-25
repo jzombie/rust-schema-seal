@@ -22,15 +22,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Map` with `Utf8` keys under the `arrow` feature (value-field
   nullability follows the flag), with recursive batch null checks
   under `arrow-array`.
-- `testing::dump_specs_if_requested`: env-gated keyless spec dump
-  (writes only under `SCHEMA_SEAL_DUMP=1`, mirroring `check_lock`'s
-  internal `SCHEMA_SEAL_MINT` handling) so downstream dump tests
-  never read the environment themselves. Both gates share the
-  `testing::ENV_DUMP` / `testing::ENV_MINT` constants and one
-  env-flag parser.
-- Breaking (crate-minor for 0.x): `LogicalType` gains the `Map`
-  variant, so downstream exhaustive matches on `LogicalType` must add
-  an arm.
+- `dump_specs_to_dir`, `lockfile_path`, and `mint_lock` at the crate
+  root: unconditional writers for downstream generator entrypoints
+  (`xtask` / example / binary) that materialize in-code
+  `TableSchema` values and signed lockfiles; `testing` contains only
+  read-only gates. `testing::check_lock` verifies with a
+  `&VerifyingKey` only — no private key, no timestamp, no env vars.
+
+### Breaking
+
+- `testing::check_lock`: signature changed from
+  `(path, expected, &SigningKey, sealed_at)` (with minting gated on
+  the `SCHEMA_SEAL_MINT` env var) to `(path, expected,
+  &VerifyingKey)` read-only verification. Minting is now crate-root
+  `mint_lock`; the `SCHEMA_SEAL_MINT` env var is gone.
+- `testing::mint_lock`, `testing::dump_specs_to_dir`, and
+  `testing::lockfile_path` moved to the crate root
+  (`schema_seal::mint_lock`, `schema_seal::dump_specs_to_dir`,
+  `schema_seal::lockfile_path`); no re-exports remain under
+  `testing`.
+- `dump_specs_to_dir` error type changed from `String` to
+  `SealError`.
+- `LogicalType` gains the `Map` variant (crate-minor for 0.x), so
+  downstream exhaustive matches on `LogicalType` must add an arm.
 
 ## [0.3.0] - 2026-12-16
 

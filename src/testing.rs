@@ -1,5 +1,8 @@
-//! Test helper: verify a committed lock in `cargo test`, mint it with
-//! `SCHEMA_SEAL_MINT=1`.
+//! Test helper: read-only gates that verify committed locks in
+//! `cargo test`. This module never writes; all file writers are
+//! crate-root functions ([`crate::mint_lock`],
+//! [`crate::dump_specs_to_dir`]) that downstream generator
+//! entrypoints call explicitly — never via environment variables.
 //!
 //! Workflow for downstream repos that materialize a [`TableSchema`] in code:
 //! ```
@@ -11,21 +14,23 @@
 //! # let schema = schema_seal::TableSchema { id: "demo".into(), version: "1".into(), description: None, order_significant: true, columns: vec![] };
 //! # let dir = std::env::temp_dir();
 //! # let _ = dir;
+//! // Read-only verification: only the public key is needed, never
+//! // the private signing key.
 //! check_lock(
 //!     &Path::new("schemas/demo.v1.sealed.json"),
 //!     &schema,
-//!     &my_signing_key(),
-//!     "2026-01-01T00:00:00Z",
+//!     &my_verifying_key(),
 //! )?;
 //! # Ok(())
 //! # }
 //! # fn my_spec() -> schema_seal::TableSchema { unimplemented!() }
-//! # fn my_signing_key() -> schema_seal::SigningKey { schema_seal::SigningKey::from_bytes(&[7u8; 32]) }
+//! # fn my_verifying_key() -> schema_seal::VerifyingKey { schema_seal::SigningKey::from_bytes(&[7u8; 32]).verifying_key() }
 //! ```
 //! Normal `cargo test` loads the lockfile, verifies the signature, and
-//! requires byte-identical canonical bytes. With `SCHEMA_SEAL_MINT=1` set,
-//! the same call cuts `seal` (new file) or `seal_next` (existing file) and
-//! writes the lockfile instead, so no custom binary is needed.
+//! requires byte-identical canonical bytes. To (re)cut a signed
+//! lockfile, call crate-root [`crate::mint_lock`] from a generator
+//! entrypoint — an `xtask`, example, or binary in the downstream
+//! crate — then commit the written file.
 //!
 //! # Keyless spec dumps: downstream writers vs. the CLI binary
 //!
@@ -34,23 +39,25 @@
 //! code; it operates only on serialized files already on disk
 //! (sealing, verifying, diffing, fingerprinting). Materializing a
 //! downstream spec as `schemas/<id>.v<version>.json` therefore runs
-//! downstream code — a `#[test]`, an `xtask`, an example, or a
-//! generator binary — calling the writers in this module:
-//!
-//! - [`dump_specs_to_dir`]: unconditional writer; use it from any
-//!   entrypoint that intends to write (xtask, example, generator).
-//! - [`dump_specs_if_requested`]: env-gated on [`ENV_DUMP`]
-//!   (`SCHEMA_SEAL_DUMP=1`); designed for a downstream `#[test]` so
-//!   normal `cargo test` stays read-only. Pair it with
-//!   [`assert_lockfiles_match`] as the per-run drift gate:
+//! downstream code — an `xtask`, example, or generator binary —
+//! calling the crate-root writer [`crate::dump_specs_to_dir`] (ordinary
+//! serialization + file writing, deliberately not in this
+//! test-assertions module):
 //!
 //! ```ignore
-//! #[test]
-//! fn dump_schema() {
-//!     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
-//!     schema_seal::testing::dump_specs_if_requested(&[my_spec()], &dir).unwrap();
+//! // In the downstream crate's xtask / example / generator binary:
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let dir = Path::new("schemas");
+//!     schema_seal::dump_specs_to_dir(&[my_spec()], dir)?;
+//!     Ok(())
 //! }
+//! ```
 //!
+//! Tests in this module are read-only gates over the dumped files;
+//! pair the generator above with [`crate::testing::assert_lockfiles_match`] as the
+//! per-run drift gate:
+//!
+//! ```ignore
 //! #[test]
 //! fn schema_matches_committed() {
 //!     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
@@ -58,75 +65,34 @@
 //! }
 //! ```
 //!
-//! Regenerate after a spec change with
-//! `SCHEMA_SEAL_DUMP=1 cargo test dump_schema`, then commit the
-//! dumped file(s). The three write paths are distinct:
-//! `SCHEMA_SEAL_DUMP` writes unsigned keyless spec JSON;
-//! `SCHEMA_SEAL_MINT` / [`check_lock`] cuts signed `.sealed.json`
-//! lockfiles; the `schema-seal` CLI seals/verifies serialized files
-//! on disk. [`ENV_DUMP`] and [`ENV_MINT`] are the public names of
-//! the two env vars.
+//! Regenerate after a spec change by re-running the generator
+//! entrypoint, then commit the dumped file(s). The write paths are
+//! distinct: crate-root `dump_specs_to_dir` writes unsigned keyless
+//! spec JSON from in-memory downstream values; crate-root
+//! [`crate::mint_lock`] cuts signed `.sealed.json` lockfiles; the
+//! `schema-seal` CLI seals/verifies serialized files on disk.
 //!
 //! [`TableSchema`]: crate::TableSchema
 
-use crate::{SchemaMetadata, SealedFile, SigningKey, TableSchema, TrustStore};
+use crate::{lockfile_path, SealedFile, TableSchema, TrustStore, VerifyingKey};
 use std::path::Path;
 
-/// Environment variable that enables keyless spec dumps in
-/// [`dump_specs_if_requested`] when set to [`ENV_ENABLE_VALUE`].
-pub const ENV_DUMP: &str = "SCHEMA_SEAL_DUMP";
-/// Environment variable that enables lock minting in [`check_lock`]
-/// when set to [`ENV_ENABLE_VALUE`].
-pub const ENV_MINT: &str = "SCHEMA_SEAL_MINT";
-/// The only value that enables an env-flagged gate ([`ENV_DUMP`] /
-/// [`ENV_MINT`]); any other value, or unset, leaves the gate off.
-const ENV_ENABLE_VALUE: &str = "1";
-
-/// Single env-flag parser shared by every gated helper: enabled iff
-/// `key` is set to exactly [`ENV_ENABLE_VALUE`].
-fn env_flag_enabled(key: &str) -> bool {
-    std::env::var(key).as_deref() == Ok(ENV_ENABLE_VALUE)
-}
-
-/// Verify `path` against `expected` without a trust store (raw key).
-/// Mints when `SCHEMA_SEAL_MINT=1` is set (see [`check_lock`]).
+/// Verify `path` against `expected` without a trust store (raw public
+/// key): the sealed file's signature must verify under
+/// `verifying_key` and its schema's canonical bytes must equal
+/// `expected`'s. Read-only — minting is crate-root [`crate::mint_lock`]
+/// called from a generator entrypoint, so verification tests never
+/// need a private `SigningKey`.
 pub fn check_lock(
     path: &Path,
     expected: &TableSchema,
-    signing_key: &SigningKey,
-    sealed_at: &str,
+    verifying_key: &VerifyingKey,
 ) -> Result<(), crate::SealError> {
-    check_lock_with_mint(
-        path,
-        expected,
-        signing_key,
-        sealed_at,
-        env_flag_enabled(ENV_MINT),
-    )
-}
-
-/// Verify `path` against `expected`, minting when `mint` is set.
-/// [`check_lock`] wires `mint` to `SCHEMA_SEAL_MINT=1`; tests call this
-/// directly with an explicit flag so they never mutate process-global
-/// environment state and stay deterministic even when the ambient
-/// environment sets `SCHEMA_SEAL_MINT=1`.
-fn check_lock_with_mint(
-    path: &Path,
-    expected: &TableSchema,
-    signing_key: &SigningKey,
-    sealed_at: &str,
-    mint: bool,
-) -> Result<(), crate::SealError> {
-    let verifying = signing_key.verifying_key();
-    if mint {
-        mint_lock(path, expected, signing_key, sealed_at)?;
-        return Ok(());
-    }
     let raw = std::fs::read_to_string(path)
         .map_err(|e| crate::SealError::TrustFile(format!("{}: {e}", path.display())))?;
     let sealed = SealedFile::from_json(&raw)
         .map_err(|e| crate::SealError::TrustFile(format!("{}: {e}", path.display())))?;
-    let got = sealed.verify_into_schema(&verifying)?;
+    let got = sealed.verify_into_schema(verifying_key)?;
     if got.canonical_bytes() != expected.canonical_bytes() {
         return Err(crate::SealError::TrustFile(format!(
             "{}: canonical bytes drift without a matching seal",
@@ -134,52 +100,6 @@ fn check_lock_with_mint(
         )));
     }
     Ok(())
-}
-
-/// Mint `path` from `expected`: `seal` when the file is missing, `seal_next`
-/// when it exists. Used by [`check_lock`] under `SCHEMA_SEAL_MINT=1`.
-pub fn mint_lock(
-    path: &Path,
-    expected: &TableSchema,
-    signing_key: &SigningKey,
-    sealed_at: &str,
-) -> Result<SealedFile, crate::SealError> {
-    let verifying = signing_key.verifying_key();
-    let sealed = match std::fs::read_to_string(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SealedFile::seal(
-            expected.clone(),
-            signing_key,
-            SchemaMetadata::default(),
-            sealed_at,
-        )?,
-        Err(e) => {
-            return Err(crate::SealError::TrustFile(format!(
-                "{}: {e}",
-                path.display()
-            )));
-        }
-        Ok(raw) => {
-            let old = SealedFile::from_json(&raw)
-                .map_err(|e| crate::SealError::TrustFile(format!("{}: {e}", path.display())))?;
-            SealedFile::seal_next(
-                &old,
-                expected.clone(),
-                signing_key,
-                &verifying,
-                SchemaMetadata::default(),
-                sealed_at,
-            )?
-        }
-    };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| crate::SealError::TrustFile(format!("{}: {e}", path.display())))?;
-        }
-    }
-    std::fs::write(path, sealed.to_json_pretty())
-        .map_err(|e| crate::SealError::TrustFile(format!("{}: {e}", path.display())))?;
-    Ok(sealed)
 }
 
 /// Verify `sealed` through `store` and require equality with `expected`.
@@ -198,64 +118,10 @@ pub fn check_lock_with_store(
 // repos: the logic lives here, each downstream test is a three-line call.
 // They panic (not `Result`) because they are test-only gates.
 
-/// Lockfile path for one spec inside `dir`: `<dir>/<id>.v<version>.json`.
-pub fn lockfile_path(dir: &Path, spec: &TableSchema) -> std::path::PathBuf {
-    dir.join(format!("{}.v{}.json", spec.id, spec.version))
-}
-
 /// Canonical version grammar (`^[1-9][0-9]*$`): no `0`, no leading zeros.
 fn is_canonical_version_str(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b[0] >= b'1' && b[0] <= b'9' && b.iter().all(|c| c.is_ascii_digit())
-}
-
-/// Write `specs` as pretty `<id>.v<version>.json` files into `dir`
-/// (plus trailing newline). Unconditional writer: call it from any
-/// entrypoint that intends to write — a downstream `xtask`, example,
-/// or generator binary, or a test. Inside a `#[test]` that must keep
-/// normal `cargo test` read-only, prefer [`dump_specs_if_requested`]
-/// instead (see the module docs for the full downstream workflow
-/// and how this differs from the `schema-seal` CLI binary, which
-/// operates only on already-serialized files).
-pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for spec in specs {
-        let path = lockfile_path(dir, spec);
-        let mut pretty =
-            serde_json::to_string_pretty(spec).map_err(|e| format!("{}: {e}", spec.id))?;
-        pretty.push('\n');
-        std::fs::write(&path, pretty).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// Dump `specs` to `<id>.v<version>.json` files in `dir`, but only
-/// when `SCHEMA_SEAL_DUMP=1` is set (mirrors [`check_lock`]'s internal
-/// `SCHEMA_SEAL_MINT` handling, so downstream dump tests never read
-/// the environment themselves). Returns `true` when files were
-/// written. Normal `cargo test` writes nothing; regenerate a spec
-/// change with:
-///
-/// ```text
-/// SCHEMA_SEAL_DUMP=1 cargo test <dump-test-name>
-/// ```
-///
-/// then commit the dumped files.
-pub fn dump_specs_if_requested(specs: &[TableSchema], dir: &Path) -> Result<bool, String> {
-    dump_specs_with_flag(specs, dir, env_flag_enabled(ENV_DUMP))
-}
-
-/// Dump `specs` to `dir` when `dump` is set; `false` writes nothing.
-/// [`dump_specs_if_requested`] wires `dump` to `SCHEMA_SEAL_DUMP=1`;
-/// tests call this directly with an explicit flag so they never
-/// mutate process-global environment state and stay deterministic
-/// even when the ambient environment sets `SCHEMA_SEAL_DUMP=1`.
-fn dump_specs_with_flag(specs: &[TableSchema], dir: &Path, dump: bool) -> Result<bool, String> {
-    if !dump {
-        return Ok(false);
-    }
-    dump_specs_to_dir(specs, dir)?;
-    Ok(true)
 }
 
 /// Assert every committed `<id>.v<version>.json` in `dir` is byte-identical
@@ -267,8 +133,8 @@ fn dump_specs_with_flag(specs: &[TableSchema], dir: &Path, dump: bool) -> Result
 /// new file instead of editing v1
 /// ```
 ///
-/// A missing file is a hard failure (dump it via
-/// [`dump_specs_if_requested`] under `SCHEMA_SEAL_DUMP=1`, then
+/// A missing file is a hard failure (dump it via crate-root
+/// [`crate::dump_specs_to_dir`] from a generator entrypoint, then
 /// commit it).
 pub fn assert_lockfiles_match(specs: &[TableSchema], dir: &Path) {
     for spec in specs {
@@ -486,7 +352,9 @@ pub fn assert_specs_committed(specs: &[TableSchema], repo_dir: &Path, subdir: &s
 #[cfg(test)]
 mod keyless_tests {
     use super::*;
-    use crate::{ColumnSpec, LogicalType};
+    use crate::{
+        dump_specs_to_dir, mint_lock, ColumnSpec, LogicalType, SchemaMetadata, SigningKey,
+    };
 
     fn spec(id: &str, version: &str, nullable: bool) -> TableSchema {
         TableSchema {
@@ -498,77 +366,13 @@ mod keyless_tests {
         }
     }
 
-    /// Scratch dir for `name`. Acquires `ENV_GUARD` itself around the
-    /// cached `temp_dir()` read; must NOT be called while already
-    /// holding `ENV_GUARD` (non-reentrant mutex — use
-    /// `tmpdir_with_guard` there instead).
     fn tmpdir(name: &str) -> std::path::PathBuf {
-        let guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        tmpdir_with_guard(name, &guard)
-    }
-
-    /// `tmpdir` for callers already holding `ENV_GUARD`: base-dir
-    /// initialization runs under the caller's guard, so it never
-    /// re-acquires the mutex on the same thread (no lock-ordering
-    /// invariant to remember). `std::env::temp_dir()` reads `TMPDIR`
-    /// from the process-global environment, so it must never race
-    /// `set_var`/`remove_var` in sibling threads; caching it once
-    /// under the guard makes every later call a lock-free `OnceLock`
-    /// read with no environ access at all.
-    fn tmpdir_with_guard(name: &str, _guard: &std::sync::MutexGuard<'_, ()>) -> std::path::PathBuf {
-        static BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let base = BASE.get_or_init(std::env::temp_dir);
-        let dir = base.join(format!("schema-seal-test-{}-{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("schema-seal-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
-
-    /// Restores a process-global env var on drop, so a panic mid-test can
-    /// never leak `SCHEMA_SEAL_MINT=1` / `SCHEMA_SEAL_DUMP=1` into sibling
-    /// tests. All env-mutating tests hold `ENV_GUARD` while the guard
-    /// lives.
-    struct EnvRestore {
-        key: &'static str,
-        prev: Option<String>,
-    }
-
-    impl EnvRestore {
-        fn set(key: &'static str, val: &str) -> Self {
-            let prev = std::env::var(key).ok();
-            std::env::set_var(key, val);
-            Self { key, prev }
-        }
-
-        fn unset(key: &'static str) -> Self {
-            let prev = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    /// The process environment is one process-global mutable table,
-    /// not isolated per variable name: every test that mutates or
-    /// reads [`ENV_MINT`] / [`ENV_DUMP`] serializes on this single
-    /// guard, so no parallel thread can observe a flag mid-flight
-    /// and concurrent `setenv`/`unsetenv` calls never race.
-    /// `tmpdir()` takes it around the cached `temp_dir()` read (via
-    /// `tmpdir_with_guard`), so sibling tests never call `getenv`
-    /// concurrently with a mutation either. Acquired
-    /// poison-tolerantly (`into_inner`): a panic in one test still
-    /// unwinds through its `EnvRestore`, so the environment is
-    /// restored and later tests must not cascade `PoisonError`
-    /// failures.
-    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn lockfiles_match_and_dump_roundtrip() {
@@ -582,57 +386,6 @@ mod keyless_tests {
         v2.columns[0].nullable = true;
         let bad = std::panic::catch_unwind(|| assert_lockfiles_match(&[v2], &dir));
         assert!(bad.is_err(), "in-place rewrite must fail");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dump_specs_with_flag_writes_only_when_set() {
-        // Explicit `dump = false`: deterministic even when the ambient
-        // environment sets `SCHEMA_SEAL_DUMP=1`.
-        let dir = tmpdir("dumpflag");
-        let missing = dir.join("s.v1.json");
-        assert!(!dump_specs_with_flag(&[spec("s", "1", false)], &dir, false).unwrap());
-        assert!(!missing.is_file(), "dump = false must write nothing");
-        assert!(dump_specs_with_flag(&[spec("s", "1", false)], &dir, true).unwrap());
-        assert!(missing.is_file(), "dump = true must write the lockfile");
-        assert_lockfiles_match(&[spec("s", "1", false)], &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dump_specs_honors_dump_env_flag() {
-        // Serialized on `ENV_GUARD` (the single process-environment
-        // mutex), poison-tolerant, restored by `Drop` even on panic.
-        // Exercises the env-reading wrapper itself: only exactly
-        // "1" dumps — "0" and unset must return `Ok(false)` and
-        // write nothing.
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tmpdir_with_guard("envdump", &_guard);
-        let lock = dir.join("s.v1.json");
-        {
-            let _restore = EnvRestore::set(ENV_DUMP, "0");
-            assert!(
-                !dump_specs_if_requested(&[spec("s", "1", false)], &dir).unwrap(),
-                "{ENV_DUMP}=0 must not dump"
-            );
-            assert!(!lock.is_file(), "{ENV_DUMP}=0 must write nothing");
-        }
-        {
-            let _restore = EnvRestore::unset(ENV_DUMP);
-            assert!(
-                !dump_specs_if_requested(&[spec("s", "1", false)], &dir).unwrap(),
-                "unset {ENV_DUMP} must not dump"
-            );
-            assert!(!lock.is_file(), "unset {ENV_DUMP} must write nothing");
-        }
-        {
-            let _restore = EnvRestore::set(ENV_DUMP, ENV_ENABLE_VALUE);
-            assert!(dump_specs_if_requested(&[spec("s", "1", false)], &dir).unwrap());
-            assert!(
-                lock.is_file(),
-                "{ENV_DUMP}={ENV_ENABLE_VALUE} must write the lockfile"
-            );
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -692,59 +445,39 @@ mod keyless_tests {
 
     #[test]
     fn check_lock_verifies_and_detects_drift() {
-        // Explicit `mint = false`: deterministic even when the ambient
-        // environment sets `SCHEMA_SEAL_MINT=1`.
         let dir = tmpdir("check");
         let path = dir.join("s.v1.sealed.json");
         let sk = SigningKey::generate(&mut rand::rng());
+        let vk = sk.verifying_key();
         let expected = spec("s", "1", false);
-        // Missing file is an error outside mint mode.
-        assert!(
-            check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).is_err()
-        );
+        // Missing file is an error: verification never writes.
+        assert!(check_lock(&path, &expected, &vk).is_err());
         mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
-        check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).unwrap();
+        check_lock(&path, &expected, &vk).unwrap();
         // Drifted expectation fails.
         let mut drifted = expected.clone();
         drifted.columns[0].nullable = true;
-        assert!(check_lock_with_mint(&path, &drifted, &sk, "2026-01-01T00:00:00Z", false).is_err());
+        assert!(check_lock(&path, &drifted, &vk).is_err());
         // Minting onto the same file evolves via `seal_next`.
         let mut v2 = expected.clone();
         v2.version = "2".into();
         v2.columns
             .push(ColumnSpec::new("b", LogicalType::Utf8, true, "B."));
         mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z").unwrap();
-        check_lock_with_mint(&path, &v2, &sk, "2026-02-01T00:00:00Z", false).unwrap();
+        check_lock(&path, &v2, &vk).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn check_lock_with_mint_writes_genesis_and_evolves() {
-        // Explicit `mint = true`: the mint path without touching the
-        // process-global flag.
-        let dir = tmpdir("mintflag");
+    fn mint_lock_writes_genesis_and_check_lock_verifies() {
+        let dir = tmpdir("mintgenesis");
         let path = dir.join("sub").join("s.v1.sealed.json");
         let sk = SigningKey::generate(&mut rand::rng());
         let expected = spec("s", "1", false);
-        check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", true).unwrap();
+        // Genesis mint creates parent dirs and writes the lockfile.
+        mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
         assert!(path.is_file(), "mint must write the lockfile");
-        check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn check_lock_honors_mint_env_flag() {
-        // The only test that mutates `SCHEMA_SEAL_MINT`: serialized on
-        // the shared `ENV_GUARD`, poison-tolerant, restored by `Drop`
-        // even on panic.
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tmpdir_with_guard("envmint", &_guard);
-        let _restore = EnvRestore::set(ENV_MINT, ENV_ENABLE_VALUE);
-        let path = dir.join("sub").join("s.v1.sealed.json");
-        let sk = SigningKey::generate(&mut rand::rng());
-        let expected = spec("s", "1", false);
-        check_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
-        assert!(path.is_file(), "mint must write the lockfile");
+        check_lock(&path, &expected, &sk.verifying_key()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -766,12 +499,9 @@ mod keyless_tests {
         let sk = SigningKey::generate(&mut rand::rng());
         let expected = spec("s", "1", false);
         // Corrupt bytes: neither verify nor mint-onto can parse them.
-        // Explicit `mint = false`: deterministic under any ambient env.
         let path = dir.join("s.v1.sealed.json");
         std::fs::write(&path, "{not json").unwrap();
-        assert!(
-            check_lock_with_mint(&path, &expected, &sk, "2026-01-01T00:00:00Z", false).is_err()
-        );
+        assert!(check_lock(&path, &expected, &sk.verifying_key()).is_err());
         assert!(mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").is_err());
         // A regular file where the parent dir should be: the write fails.
         let blocker = dir.join("blocker");

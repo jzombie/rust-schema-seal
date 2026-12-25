@@ -62,8 +62,9 @@ pub mod renderers;
 pub use renderers::markdown;
 pub use renderers::{schema_to_markdown, schema_to_svg};
 
-/// Test helper: verify a committed lock in `cargo test`, mint it with
-/// `SCHEMA_SEAL_MINT=1`. See [`testing`] for the workflow.
+/// Test helper: read-only drift gates for committed locks (verify a
+/// committed lock in `cargo test`; mint explicitly from a generator
+/// entrypoint). See [`testing`] for the workflow.
 pub mod testing;
 
 /// Runtime value validation: check a `serde_json::Value` against a
@@ -552,6 +553,86 @@ impl TableSchema {
         }
         Ok(())
     }
+}
+
+// ── Spec lockfile writing (downstream generator entrypoints) ─────────────────
+
+/// Lockfile path for one spec inside `dir`: `<dir>/<id>.v<version>.json`.
+pub fn lockfile_path(dir: &std::path::Path, spec: &TableSchema) -> std::path::PathBuf {
+    dir.join(format!("{}.v{}.json", spec.id, spec.version))
+}
+
+/// Write `specs` as pretty `<id>.v<version>.json` files into `dir`
+/// (plus trailing newline): the unconditional writer downstream
+/// projects call from an `xtask`, example, or generator binary (or
+/// an explicitly invoked test) to materialize in-code `TableSchema`
+/// values as committed lockfiles.
+///
+/// This lives at the crate root, not in [`testing`], because it is
+/// ordinary serialization + file writing, not a test assertion. The
+/// `schema-seal` CLI binary cannot do this job: it operates only on
+/// serialized files already on disk and cannot compile or evaluate
+/// downstream Rust code. Read-only test gates over the dumped files
+/// live in [`testing`].
+pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &std::path::Path) -> Result<(), SealError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| SealError::TrustFile(format!("{}: {e}", dir.display())))?;
+    for spec in specs {
+        let path = lockfile_path(dir, spec);
+        let mut pretty = serde_json::to_string_pretty(spec)
+            .map_err(|e| SealError::TrustFile(format!("{}: {e}", spec.id)))?;
+        pretty.push('\n');
+        std::fs::write(&path, pretty)
+            .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Mint `path` from `expected`: `seal` when the file is missing,
+/// `seal_next` when it exists, writing the signed lockfile (parent
+/// dirs created). The file-writing counterpart to the read-only
+/// [`testing::check_lock`]: call it from a generator entrypoint
+/// (`xtask`, example, binary) when you intend to write, never from a
+/// per-run test gate.
+pub fn mint_lock(
+    path: &std::path::Path,
+    expected: &TableSchema,
+    signing_key: &SigningKey,
+    sealed_at: &str,
+) -> Result<SealedFile, SealError> {
+    let verifying = signing_key.verifying_key();
+    let sealed = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SealedFile::seal(
+            expected.clone(),
+            signing_key,
+            SchemaMetadata::default(),
+            sealed_at,
+        )?,
+        Err(e) => {
+            return Err(SealError::TrustFile(format!("{}: {e}", path.display())));
+        }
+        Ok(raw) => {
+            let old = SealedFile::from_json(&raw)
+                .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+            SealedFile::seal_next(
+                &old,
+                expected.clone(),
+                signing_key,
+                &verifying,
+                SchemaMetadata::default(),
+                sealed_at,
+            )?
+        }
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+        }
+    }
+    std::fs::write(path, sealed.to_json_pretty())
+        .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+    Ok(sealed)
 }
 
 // ── Unsigned metadata (never fingerprinted) ──────────────────────────────────

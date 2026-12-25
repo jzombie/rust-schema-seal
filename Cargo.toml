@@ -9,7 +9,7 @@ documentation = "https://docs.rs/schema-seal"
 repository.workspace = true
 license.workspace = true
 readme = "README.md"
-exclude = [".github/", ".oxdock/", ".oxdock-render.json", "AGENTS.md"]
+exclude = [".cargo/", ".github/", ".oxdock/", ".oxdock-render.json", "AGENTS.md", "xtask/"]
 keywords = ["schema", "versioning", "ed25519", "lockfile", "compatibility"]
 categories = ["cryptography", "data-structures", "development-tools"]
 
@@ -17,7 +17,8 @@ categories = ["cryptography", "data-structures", "development-tools"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 [workspace]
-members = ["."]
+members = [".", "xtask"]
+default-members = ["."]
 resolver = "2"
 
 [workspace.package]

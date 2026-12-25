@@ -124,8 +124,8 @@ which are minor-bump only.
 ## 4. Verify before tagging
 
 Rendering requires the precompiled `oxdock-render` binary on
-`PATH`, invoked from the repo root as `oxdock-render --root .` (there is no
-cargo wrapper).
+`PATH`, invoked from the repo root as `oxdock-render --root .`
+(`cargo xtask` is a thin pass-through to the same binary).
 The pinned renderer release is a set of oxdock-render global
 values in `.oxdock/template/_global/render-pin.json` (merged into
 `$global` via `.oxdock-render.json`, alongside the pre-hook's generated version

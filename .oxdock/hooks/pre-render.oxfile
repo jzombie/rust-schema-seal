@@ -41,7 +41,9 @@ RUN [
 LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
 LET $version: STRING = $manifest.workspace.package.version
 LET $split: LIST<STRING> = TEXT_SPLIT($version, "-")
-LET $core: STRING = $split.0
+LET $stem: STRING = $split.0
+LET $plus: LIST<STRING> = TEXT_SPLIT($stem, "+")
+LET $core: STRING = $plus.0
 LET $parts: LIST<STRING> = TEXT_SPLIT($core, ".")
 IF LEN($parts) != 3 {
   FAIL "workspace.package.version '{{ $version }}' is not a three-part version (want X.Y.Z with optional -suffix)"

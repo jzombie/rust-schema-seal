@@ -147,7 +147,7 @@ pub(crate) fn is_portable_segment(s: &str) -> bool {
 /// and pruning `orders` would delete it).
 ///
 /// Returns the problem as a ready-to-return/panic message:
-/// [`dump_specs_to_dir`] maps it to `SealError::InvalidSchema`, the
+/// [`crate::dump_specs_to_dir`] maps it to `SealError::InvalidSchema`, the
 /// `testing` gates panic with it verbatim — one rulebook, two
 /// surfaces.
 pub(crate) fn spec_set_error(specs: &[TableSchema], rolling: bool) -> Option<String> {

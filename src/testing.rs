@@ -451,6 +451,28 @@ mod keyless_tests {
     }
 
     #[test]
+    fn lockfile_paths_resolve_by_mode() {
+        let dir = Path::new("schemas");
+        let s = spec("orders", "2", false);
+        assert_eq!(
+            crate::lockfile_path(dir, &s),
+            dir.join("orders.v2.schema.json")
+        );
+        assert_eq!(
+            crate::rolling_lockfile_path(dir, &s),
+            dir.join("orders.schema.json")
+        );
+        assert_eq!(
+            crate::spec_lockfile_path(dir, &s, false),
+            crate::lockfile_path(dir, &s)
+        );
+        assert_eq!(
+            crate::spec_lockfile_path(dir, &s, true),
+            crate::rolling_lockfile_path(dir, &s)
+        );
+    }
+
+    #[test]
     fn lockfiles_match_and_dump_roundtrip() {
         let dir = tmpdir("match");
         let specs = vec![spec("s", "1", false)];
@@ -530,6 +552,31 @@ mod keyless_tests {
     }
 
     #[test]
+    fn rolling_assert_fails_on_stale_versioned_file() {
+        // With the rolling file itself present and matching, a
+        // leftover versioned file for the same id is the failure:
+        // the gate reaches its stale scan and names the survivor.
+        let dir = tmpdir("rollingstale");
+        let v1 = spec("s", "1", false);
+        dump_specs_to_dir(std::slice::from_ref(&v1), &dir, true).unwrap();
+        assert_lockfiles_match(std::slice::from_ref(&v1), &dir, true);
+        std::fs::write(dir.join("s.v1.schema.json"), "{}").unwrap();
+        let bad = std::panic::catch_unwind(|| {
+            assert_lockfiles_match(std::slice::from_ref(&v1), &dir, true)
+        });
+        let msg = bad
+            .expect_err("stale versioned file must fail the rolling gate")
+            .downcast_ref::<String>()
+            .expect("panic message")
+            .clone();
+        assert!(msg.contains("stale rolling lockfile"), "{msg}");
+        assert!(msg.contains("s.v1.schema.json"), "{msg}");
+        std::fs::remove_file(dir.join("s.v1.schema.json")).unwrap();
+        assert_lockfiles_match(std::slice::from_ref(&v1), &dir, true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chain_and_rolling_ignore_ordinary_data_json() {
         let dir = tmpdir("datajson");
         dump_specs_to_dir(&[spec("s", "1", false)], &dir, false).unwrap();
@@ -560,19 +607,23 @@ mod keyless_tests {
         );
         assert_lockfiles_match(&[spec("s", "2", false)], &dir, true);
         assert!(dir.join("s.json").exists(), "data JSON kept after gate");
-        // The chain gate is accumulate-only: with rolling files in
-        // the dir it errors by name instead of skipping them.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_gate_rejects_rolling_lockfiles() {
+        // The chain gate is accumulate-only: a rolling file in the
+        // dir errors by name instead of being skipped and passing.
+        let dir = tmpdir("chainrolling");
+        dump_specs_to_dir(&[spec("s", "1", false)], &dir, true).unwrap();
+        assert!(dir.join("s.schema.json").exists());
         let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
         let msg = bad
             .expect_err("rolling files must fail the chain gate")
             .downcast_ref::<String>()
             .expect("panic message")
             .clone();
-        assert!(msg.contains("rolling lockfile"), "{msg}");
-        assert!(
-            dir.join("s.json").exists(),
-            "data JSON kept after chain error"
-        );
+        assert!(msg.contains("rolling lockfile s.schema.json"), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

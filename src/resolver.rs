@@ -155,24 +155,24 @@ pub(crate) fn spec_set_error(specs: &[TableSchema], rolling: bool) -> Option<Str
     let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     let mut by_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for spec in specs {
-        if !is_portable_segment(&spec.id) || !is_portable_segment(&spec.version) {
-            return Some(format!(
-                "spec `{}`: id/version must be portable filename segments \
-                 (ASCII alphanumeric, `_`, `-`, `.`; no leading/trailing `.` or `..`)",
-                spec.id
-            ));
-        }
+        // Single-segment first: a traversal id (`../evil`, `a/b`)
+        // must be reported as escaping `dir`, which it is — the
+        // portable check below would also reject it, less clearly.
         let resolved = spec_lockfile_path(std::path::Path::new(""), spec, rolling);
-        let file_name = resolved
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut components = std::path::Path::new(&file_name).components();
+        let mut components = resolved.components();
         let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
             && components.next().is_none();
         if !single_normal {
             return Some(format!(
-                "spec `{}`: lockfile name `{file_name}` is not a single path segment",
+                "spec `{}`: lockfile name `{}` is not a single path segment",
+                spec.id,
+                resolved.display()
+            ));
+        }
+        if !is_portable_segment(&spec.id) || !is_portable_segment(&spec.version) {
+            return Some(format!(
+                "spec `{}`: id/version must be portable filename segments \
+                 (ASCII alphanumeric, `_`, `-`, `.`; no leading/trailing `.` or `..`)",
                 spec.id
             ));
         }

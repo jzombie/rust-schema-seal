@@ -1,4 +1,4 @@
-# schema-seal — Spec v0.4.0
+# schema-seal — Spec v0.4.1
 
 Normative wire specification for versioned, Ed25519-sealed tabular
 `TableSchema` definitions (nested struct columns, homogeneous lists, homogeneous maps, and custom scalar types).

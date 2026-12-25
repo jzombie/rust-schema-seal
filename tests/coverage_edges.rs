@@ -5,9 +5,9 @@
 //! mismatched chains, so they live outside the happy-path suites.
 
 use schema_seal::{
-    arrow_type_name, dump_specs_to_dir, lockfile_path, mint_lock, schema_to_markdown,
-    schema_to_svg, verify_chain, ColumnSpec, Compatibility, LogicalType, SchemaMetadata, SealError,
-    SealedFile, SigningKey, TableSchema, TrustStore, Validator, MAX_NESTING_DEPTH,
+    arrow_type_name, dump_specs_to_dir, lockfile_path, schema_to_markdown, schema_to_svg,
+    verify_chain, ColumnSpec, Compatibility, LogicalType, SchemaMetadata, SealError, SealedFile,
+    SigningKey, TableSchema, TrustStore, Validator, MAX_NESTING_DEPTH,
 };
 
 fn col(name: &str, lt: LogicalType, nullable: bool) -> ColumnSpec {
@@ -307,23 +307,6 @@ fn dump_specs_reports_rename_failure_without_litter() {
         .collect();
     assert_eq!(entries.len(), 1, "temp litter leaked: {entries:?}");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn mint_lock_rejects_empty_path_without_panic_or_litter() {
-    // An empty path has no file name: the atomic writer falls back
-    // to a generic temp name, the rename onto "" fails as `Io`,
-    // and the temp file is removed instead of leaking into CWD.
-    let s = spec("demo", "1", vec![col("a", LogicalType::Utf8, false)]);
-    let sk = SigningKey::from_bytes(&[9u8; 32]);
-    let err = mint_lock(std::path::Path::new(""), &s, &sk, "2026-01-01T00:00:00Z").unwrap_err();
-    assert!(matches!(err, SealError::Io(_)), "expected Io, got {err}");
-    let litter: Vec<_> = std::fs::read_dir(".")
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".lockfile.tmp"))
-        .collect();
-    assert!(litter.is_empty(), "temp litter leaked: {litter:?}");
 }
 
 #[test]

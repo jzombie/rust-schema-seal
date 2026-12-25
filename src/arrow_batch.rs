@@ -2366,14 +2366,17 @@ mod tests {
     #[test]
     fn non_nullable_column_reports_first_null_row() {
         let column = ColumnSpec::new("c", LogicalType::Utf8, false, "C.");
-        let array = utf8(vec![Some("a"), Some("b"), None]);
-        let err = check_column_values(&column, &array, None, 0, ValidationMode::Strict)
-            .unwrap_err()
-            .render("c");
+        // Two nulls: attribution must stay on the first (row 2) while
+        // the count covers both.
+        let array = utf8(vec![Some("a"), Some("b"), None, None]);
+        let loc =
+            check_column_values(&column, &array, None, 0, ValidationMode::Strict).unwrap_err();
+        assert_eq!(loc.row, Some(2));
+        let err = loc.render("c");
         assert_eq!(err.path, "c", "{err}");
         assert!(
             err.message
-                .contains("non-nullable column `c` contains 1 null(s)"),
+                .contains("non-nullable column `c` contains 2 null(s)"),
             "{err}"
         );
     }

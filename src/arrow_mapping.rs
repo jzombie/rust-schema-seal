@@ -1731,5 +1731,77 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("exceeds max"), "{err}");
+
+        // The same bound per container kind, in the crate's 1-based
+        // depth numbering (outermost container = depth 1; see
+        // `MAX_NESTING_DEPTH`): 16 nested containers are accepted
+        // at every entry point, and the 17th fails its own entry
+        // guard (`depth + 1 > MAX_NESTING_DEPTH` on the 0-based
+        // enclosing count) — for `List` and `Map` innermost alike.
+        // A scalar entered past the bound fails on the scalar
+        // guard. Same direct-call rationale as above.
+        let mut lt_list = LogicalType::Utf8;
+        let mut dt_list = DataType::Utf8;
+        for _ in 0..=crate::MAX_NESTING_DEPTH {
+            lt_list = LogicalType::List {
+                element: Box::new(lt_list),
+            };
+            dt_list = DataType::List(Arc::new(Field::new("element", dt_list, false)));
+        }
+        let err = check_logical_dtype(
+            "deep",
+            &lt_list,
+            &dt_list,
+            ValidationMode::Strict,
+            &crate::DefaultMapper,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
+
+        // `Map` innermost (wrapped by 16 lists), so the map itself
+        // is the 17th container and must hit the `Map` entry guard.
+        let mut lt_map = LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::Utf8),
+        };
+        let mut dt_map = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(arrow_schema::Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, false),
+                ])),
+                false,
+            )),
+            false,
+        );
+        for _ in 0..crate::MAX_NESTING_DEPTH {
+            lt_map = LogicalType::List {
+                element: Box::new(lt_map),
+            };
+            dt_map = DataType::List(Arc::new(Field::new("element", dt_map, false)));
+        }
+        let err = check_logical_dtype(
+            "deep",
+            &lt_map,
+            &dt_map,
+            ValidationMode::Strict,
+            &crate::DefaultMapper,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
+
+        let err = check_logical_dtype(
+            "deep",
+            &LogicalType::Utf8,
+            &DataType::Utf8,
+            ValidationMode::Strict,
+            &crate::DefaultMapper,
+            crate::MAX_NESTING_DEPTH + 1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 }

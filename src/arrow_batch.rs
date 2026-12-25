@@ -2225,4 +2225,386 @@ mod tests {
             .render("m");
         assert!(err.to_string().contains("expected map array"), "{err}");
     }
+
+    #[test]
+    fn open_struct_walk_rejects_duplicates_and_skips_missing_nullable() {
+        // Direct-worker coverage (schema validation fires first on
+        // the public path): an Open struct walk must fail closed on
+        // a duplicated field name and skip a missing nullable field.
+        let lt = LogicalType::Table {
+            fields: vec![
+                ColumnSpec::new("a", LogicalType::Utf8, true, "A."),
+                ColumnSpec::new("b", LogicalType::Int64, false, "B."),
+            ],
+        };
+        let dup_fields = arrow_schema::Fields::from(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int64, false),
+        ]);
+        // SAFETY: lengths are consistent (one row throughout); the
+        // duplicated field name is the fixture under test.
+        let dup = Arc::new(unsafe {
+            StructArray::new_unchecked(
+                dup_fields,
+                vec![
+                    utf8(vec![Some("x")]),
+                    utf8(vec![Some("y")]),
+                    Arc::new(arrow_array::Int64Array::from(vec![1])) as ArrayRef,
+                ],
+                None,
+            )
+        }) as ArrayRef;
+        let err = check_values(&lt, &dup, None, 0, ValidationMode::Open)
+            .unwrap_err()
+            .render("t");
+        assert_eq!(err.path, "t.a", "{err}");
+        assert!(
+            err.message
+                .contains("expected field `a` exactly once: duplicate field"),
+            "{err}"
+        );
+
+        let only_b = Arc::new(unsafe {
+            StructArray::new_unchecked(
+                arrow_schema::Fields::from(vec![Field::new("b", DataType::Int64, false)]),
+                vec![Arc::new(arrow_array::Int64Array::from(vec![1])) as ArrayRef],
+                None,
+            )
+        }) as ArrayRef;
+        assert!(check_values(&lt, &only_b, None, 0, ValidationMode::Open).is_ok());
+    }
+
+    #[test]
+    fn list_hostile_offsets_and_nested_error_translation() {
+        use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+
+        let lt = LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        };
+        // SAFETY: the overrun end offset is the fixture under test;
+        // the constructor itself performs no bounds validation.
+        let hostile = Arc::new(unsafe {
+            ListArray::new_unchecked(
+                Arc::new(Field::new("element", DataType::Utf8, false)),
+                OffsetBuffer::new_unchecked(ScalarBuffer::from(vec![0, 5])),
+                utf8(vec![Some("a")]),
+                None,
+            )
+        }) as ArrayRef;
+        let err = check_values(&lt, &hostile, None, 0, ValidationMode::Strict)
+            .unwrap_err()
+            .render("l");
+        assert_eq!(err.path, "l[0]", "{err}");
+        assert!(err.message.contains("list offsets out of bounds"), "{err}");
+
+        // A null in a non-nullable struct field inside row 1 must be
+        // translated back to (row, element offset), not reported at
+        // the flattened values index.
+        let fields = arrow_schema::Fields::from(vec![Field::new("x", DataType::Utf8, false)]);
+        // SAFETY: lengths are consistent (2 rows throughout); the
+        // unmasked null in the non-nullable field is the fixture
+        // under test, exactly as a file reader could produce it.
+        let values = Arc::new(unsafe {
+            StructArray::new_unchecked(fields.clone(), vec![utf8(vec![Some("a"), None])], None)
+        }) as ArrayRef;
+        let lists = Arc::new(ListArray::new(
+            Arc::new(Field::new("element", DataType::Struct(fields), false)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 2])),
+            values,
+            None,
+        )) as ArrayRef;
+        let lt = LogicalType::List {
+            element: Box::new(LogicalType::Table {
+                fields: vec![ColumnSpec::new("x", LogicalType::Utf8, false, "X.")],
+            }),
+        };
+        let err = check_values(&lt, &lists, None, 0, ValidationMode::Strict)
+            .unwrap_err()
+            .render("vals");
+        assert_eq!(err.path, "vals[1][0].x", "{err}");
+        assert!(
+            err.message
+                .contains("non-nullable column `x` contains 1 null(s)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn container_entry_depth_guards_fire_directly() {
+        // A `Table`/`Map` entered at the depth bound fails on entry
+        // even before any child (or downcast) is examined.
+        let array: ArrayRef = Arc::new(BooleanArray::from(vec![true])) as ArrayRef;
+        let table = LogicalType::Table { fields: vec![] };
+        let err = check_values(
+            &table,
+            &array,
+            None,
+            MAX_NESTING_DEPTH,
+            ValidationMode::Strict,
+        )
+        .unwrap_err()
+        .render("t");
+        assert!(err.message.contains("exceeds max"), "{err}");
+
+        let map = LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::Utf8),
+        };
+        let err = check_values(
+            &map,
+            &array,
+            None,
+            MAX_NESTING_DEPTH,
+            ValidationMode::Strict,
+        )
+        .unwrap_err()
+        .render("m");
+        assert!(err.message.contains("exceeds max"), "{err}");
+    }
+
+    #[test]
+    fn non_nullable_column_reports_first_null_row() {
+        let column = ColumnSpec::new("c", LogicalType::Utf8, false, "C.");
+        let array = utf8(vec![Some("a"), Some("b"), None]);
+        let err = check_column_values(&column, &array, None, 0, ValidationMode::Strict)
+            .unwrap_err()
+            .render("c");
+        assert_eq!(err.path, "c", "{err}");
+        assert!(
+            err.message
+                .contains("non-nullable column `c` contains 1 null(s)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn large_utf8_map_keys_duplicate_reports_key() {
+        // The `LargeStringArray` key arm must resolve keys for
+        // duplicate detection and error provenance exactly like the
+        // `StringArray` arm.
+        let entries_fields = arrow_schema::Fields::from(vec![
+            Field::new("key", DataType::LargeUtf8, false),
+            Field::new("value", DataType::UInt64, false),
+        ]);
+        // SAFETY: lengths are consistent (2 entries, offsets [0, 2]);
+        // unchecked only to pair `LargeUtf8` keys with entries.
+        let entries = unsafe {
+            StructArray::new_unchecked(
+                entries_fields.clone(),
+                vec![
+                    Arc::new(arrow_array::LargeStringArray::from(vec![
+                        Some("a"),
+                        Some("a"),
+                    ])) as ArrayRef,
+                    Arc::new(arrow_array::UInt64Array::from(vec![1, 2])) as ArrayRef,
+                ],
+                None,
+            )
+        };
+        let map = Arc::new(unsafe {
+            MapArray::new_unchecked(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(entries_fields),
+                    false,
+                )),
+                arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0, 2])),
+                entries,
+                None,
+                false,
+            )
+        }) as ArrayRef;
+        let lt = LogicalType::Map {
+            nullable: false,
+            value: Box::new(LogicalType::UInt64),
+        };
+        let err = check_values(&lt, &map, None, 0, ValidationMode::Strict)
+            .unwrap_err()
+            .render("m");
+        assert_eq!(err.path, "m[0][\"a\"]", "{err}");
+        assert!(err.message.contains("duplicate map key `a`"), "{err}");
+    }
+
+    #[test]
+    fn rebind_guards_leave_mismatched_arrays_untouched_and_rebind_containers() {
+        use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+
+        fn struct_dt(fields: Vec<Field>) -> DataType {
+            DataType::Struct(arrow_schema::Fields::from(fields))
+        }
+
+        // List: a non-list array against a List expectation is cloned
+        // untouched; a list under a producer element name is rebound
+        // to the expected field.
+        let expected_list = DataType::List(Arc::new(Field::new("element", DataType::Int32, false)));
+        let text = utf8(vec![Some("x")]);
+        let rebound = rebind_array(&text, &expected_list, "c").unwrap();
+        assert_eq!(rebound.data_type(), &DataType::Utf8);
+
+        let producer_list = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, false)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 2])),
+            Arc::new(arrow_array::Int32Array::from(vec![1, 2])) as ArrayRef,
+            None,
+        )) as ArrayRef;
+        let rebound = rebind_array(&producer_list, &expected_list, "c").unwrap();
+        assert_eq!(rebound.data_type(), &expected_list);
+        let rebound_list = rebound.as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(rebound_list.values().len(), 2);
+
+        // Map guards: non-map array, non-struct entries expectation,
+        // and a one-field entries expectation all clone untouched.
+        let map = make_map_array(
+            vec![0, 1],
+            vec![Some("a")],
+            Arc::new(arrow_array::UInt64Array::from(vec![7])) as ArrayRef,
+            None,
+            None,
+        );
+        let map_dt = map.data_type().clone();
+        let rebound = rebind_array(&text, &map_dt, "m").unwrap();
+        assert_eq!(rebound.data_type(), &DataType::Utf8);
+
+        let bad_entries = DataType::Map(
+            Arc::new(Field::new("entries", DataType::Utf8, false)),
+            false,
+        );
+        let rebound = rebind_array(&map, &bad_entries, "m").unwrap();
+        assert_eq!(rebound.data_type(), &map_dt);
+
+        let one_field = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                struct_dt(vec![Field::new("key", DataType::Utf8, false)]),
+                false,
+            )),
+            false,
+        );
+        let rebound = rebind_array(&map, &one_field, "m").unwrap();
+        assert_eq!(rebound.data_type(), &map_dt);
+
+        // Struct: renamed fields rebind; a field-count mismatch
+        // clones untouched.
+        let strukt = Arc::new(StructArray::new(
+            arrow_schema::Fields::from(vec![Field::new("a", DataType::Utf8, true)]),
+            vec![utf8(vec![Some("x")])],
+            None,
+        )) as ArrayRef;
+        let renamed = struct_dt(vec![Field::new("x", DataType::Utf8, true)]);
+        let rebound = rebind_array(&strukt, &renamed, "t").unwrap();
+        assert_eq!(rebound.data_type(), &renamed);
+
+        let two_fields = struct_dt(vec![
+            Field::new("x", DataType::Utf8, true),
+            Field::new("y", DataType::Utf8, true),
+        ]);
+        let rebound = rebind_array(&strukt, &two_fields, "t").unwrap();
+        assert_eq!(rebound.data_type(), strukt.data_type());
+
+        // A non-struct array against a Struct expectation is also
+        // cloned untouched.
+        let rebound = rebind_array(&text, &renamed, "t").unwrap();
+        assert_eq!(rebound.data_type(), &DataType::Utf8);
+
+        // Scalar expectations never rewrite the array.
+        let rebound = rebind_array(&text, &DataType::Int64, "c").unwrap();
+        assert_eq!(rebound.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn unsorted_map_row_guards_via_rebind() {
+        // `keys_sorted` may only be upgraded after verifying order:
+        // large-string keys verify through their own arm, non-string
+        // keys and out-of-bounds offsets fail closed at row 0, and a
+        // null row is skipped rather than inspected.
+        let hostile = |offsets: Vec<i32>, keys: ArrayRef, nulls: Option<Vec<bool>>| -> ArrayRef {
+            let key_dt = keys.data_type().clone();
+            let n = keys.len();
+            // SAFETY: buffers are length-consistent except for the
+            // offsets under test; unchecked as in `make_map_array`.
+            let entries = unsafe {
+                StructArray::new_unchecked(
+                    arrow_schema::Fields::from(vec![
+                        Field::new("key", key_dt.clone(), false),
+                        Field::new("value", DataType::UInt64, false),
+                    ]),
+                    vec![
+                        keys,
+                        Arc::new(arrow_array::UInt64Array::from(vec![1u64; n])) as ArrayRef,
+                    ],
+                    None,
+                )
+            };
+            Arc::new(unsafe {
+                MapArray::new_unchecked(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(arrow_schema::Fields::from(vec![
+                            Field::new("key", key_dt.clone(), false),
+                            Field::new("value", DataType::UInt64, false),
+                        ])),
+                        false,
+                    )),
+                    arrow::buffer::OffsetBuffer::new_unchecked(arrow::buffer::ScalarBuffer::from(
+                        offsets,
+                    )),
+                    entries,
+                    nulls.map(|v| v.into_iter().collect::<arrow::buffer::NullBuffer>()),
+                    false,
+                )
+            }) as ArrayRef
+        };
+        let sorted_dt = |key_dt: DataType| {
+            DataType::Map(
+                Arc::new(Field::new(
+                    "key_value",
+                    DataType::Struct(arrow_schema::Fields::from(vec![
+                        Field::new("keys", key_dt, false),
+                        Field::new("values", DataType::UInt64, false),
+                    ])),
+                    false,
+                )),
+                true,
+            )
+        };
+
+        // LargeUtf8 keys, descending: rejected.
+        let map = hostile(
+            vec![0, 2],
+            Arc::new(arrow_array::LargeStringArray::from(vec!["b", "a"])) as ArrayRef,
+            None,
+        );
+        let err = rebind_array(&map, &sorted_dt(DataType::LargeUtf8), "m").unwrap_err();
+        assert_eq!(err.path, "m[0]", "{err}");
+        assert!(err.message.contains("not sorted"), "{err}");
+
+        // Integer keys cannot be order-verified: fail closed.
+        let map = hostile(
+            vec![0, 2],
+            Arc::new(arrow_array::Int32Array::from(vec![2, 1])) as ArrayRef,
+            None,
+        );
+        let err = rebind_array(&map, &sorted_dt(DataType::Int32), "m").unwrap_err();
+        assert_eq!(err.path, "m[0]", "{err}");
+
+        // End offset beyond the keys buffer: fail closed at row 0.
+        let map = hostile(vec![0, 3], utf8(vec![Some("a"), Some("b")]), None);
+        let err = rebind_array(&map, &sorted_dt(DataType::Utf8), "m").unwrap_err();
+        assert_eq!(err.path, "m[0]", "{err}");
+
+        // Null first row skipped; the valid second row is sorted, so
+        // the upgrade succeeds and rebinds as ordered.
+        let map = hostile(
+            vec![0, 1, 3],
+            utf8(vec![Some("x"), Some("a"), Some("b")]),
+            Some(vec![false, true]),
+        );
+        let rebound = rebind_array(&map, &sorted_dt(DataType::Utf8), "m").unwrap();
+        let rebound_map = rebound.as_any().downcast_ref::<MapArray>().unwrap();
+        assert!(
+            rebound_map.ordered(),
+            "verified sorted keys rebound as sorted"
+        );
+    }
 }

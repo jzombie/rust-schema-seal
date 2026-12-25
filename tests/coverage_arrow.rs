@@ -7,8 +7,8 @@
 #![cfg(feature = "arrow")]
 
 use schema_seal::{
-    to_arrow_field, to_arrow_schema, ColumnSpec, LogicalType, Stamped, TableSchema, Validate,
-    Validator,
+    arrow_schema::DataType, to_arrow_field, to_arrow_schema, ColumnSpec, LogicalType, Stamped,
+    TableSchema, Validate, Validator,
 };
 
 #[test]
@@ -188,6 +188,398 @@ fn arrow_map_schema_tolerates_producer_names_sorted_and_open_evolution() {
     let schema = ArrowSchema::new(vec![missing_nullable]);
     open.validate(&schema).unwrap();
     assert!(strict.validate(&schema).is_err());
+}
+
+/// Validate a one-column spec carrying `lt` against a hand-built
+/// Arrow field of `dt` (stamp ignored), returning the rendered
+/// failure. Drives the structural matcher's error branches, which
+/// `to_arrow_schema` output (always well-formed) cannot reach.
+fn validate_one(lt: LogicalType, dt: DataType, open: bool) -> Result<(), String> {
+    use schema_seal::arrow_schema::{Field, Schema as ArrowSchema};
+    use schema_seal::StampPolicy;
+    let spec = TableSchema {
+        id: "demo".into(),
+        version: "1".into(),
+        description: None,
+        order_significant: true,
+        columns: vec![col("c", lt, true)],
+    };
+    let validator = if open {
+        Validator::open(&spec).unwrap()
+    } else {
+        Validator::strict(&spec).unwrap()
+    };
+    validator
+        .with_stamp(StampPolicy::Ignore)
+        .validate(&ArrowSchema::new(vec![Field::new("c", dt, true)]))
+        .map_err(|e| e.to_string())
+}
+
+fn struct_dt(fields: Vec<(&str, DataType, bool)>) -> DataType {
+    use schema_seal::arrow_schema::{DataType as Dt, Field};
+    Dt::Struct(
+        fields
+            .into_iter()
+            .map(|(name, dt, nullable)| Field::new(name, dt, nullable))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn map_dt(entries_name: &str, entries_nullable: bool, entries_dt: DataType) -> DataType {
+    use schema_seal::arrow_schema::{DataType as Dt, Field};
+    use std::sync::Arc;
+    Dt::Map(
+        Arc::new(Field::new(entries_name, entries_dt, entries_nullable)),
+        false,
+    )
+}
+
+#[test]
+fn schema_validation_rejects_table_dtype_mismatches_strict_and_open() {
+    use schema_seal::arrow_schema::DataType;
+
+    let table = || LogicalType::Table {
+        fields: vec![
+            col("a", LogicalType::Utf8, false),
+            col("b", LogicalType::Int64, true),
+        ],
+    };
+    let good = || {
+        struct_dt(vec![
+            ("a", DataType::Utf8, false),
+            ("b", DataType::Int64, true),
+        ])
+    };
+
+    // Wrong container kind.
+    let err = validate_one(table(), DataType::Utf8, false).unwrap_err();
+    assert!(err.contains("expected Struct"), "{err}");
+
+    // Strict: field name and nullability mismatches.
+    let err = validate_one(
+        table(),
+        struct_dt(vec![
+            ("x", DataType::Utf8, false),
+            ("b", DataType::Int64, true),
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("expected field `a`, got `x`"), "{err}");
+
+    let err = validate_one(
+        table(),
+        struct_dt(vec![
+            ("a", DataType::Utf8, true),
+            ("b", DataType::Int64, true),
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("`c.a` nullability mismatch (expected field nullable=false, got true)"),
+        "{err}"
+    );
+
+    // Open: missing required, duplicate, nullability, out of order.
+    let err =
+        validate_one(table(), struct_dt(vec![("b", DataType::Int64, true)]), true).unwrap_err();
+    assert!(err.contains("`a` exactly once: not found"), "{err}");
+
+    let err = validate_one(
+        table(),
+        struct_dt(vec![
+            ("a", DataType::Utf8, false),
+            ("a", DataType::Utf8, false),
+            ("b", DataType::Int64, true),
+        ]),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("`a` exactly once: duplicate field"), "{err}");
+
+    let err = validate_one(
+        table(),
+        struct_dt(vec![
+            ("a", DataType::Utf8, true),
+            ("b", DataType::Int64, true),
+        ]),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("`c.a` nullability mismatch"), "{err}");
+
+    let err = validate_one(
+        table(),
+        struct_dt(vec![
+            ("b", DataType::Int64, true),
+            ("a", DataType::Utf8, false),
+        ]),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("`c.b` out of order"), "{err}");
+
+    // The well-formed shape still validates in both modes.
+    validate_one(table(), good(), false).unwrap();
+    validate_one(table(), good(), true).unwrap();
+}
+
+#[test]
+fn nesting_depth_boundary_agrees_across_entry_points() {
+    // Depth is 1-based (outermost container = depth 1): exactly
+    // `MAX_NESTING_DEPTH` (16) nested containers must be accepted
+    // by spec validation, Arrow conversion, and Arrow schema
+    // validation alike; 17 must be rejected at every one of them.
+    // Guards against off-by-one drift between the walkers.
+    use schema_seal::{to_arrow_type, MAX_NESTING_DEPTH};
+
+    fn list_n(n: usize) -> LogicalType {
+        let mut lt = LogicalType::Utf8;
+        for _ in 0..n {
+            lt = LogicalType::List {
+                element: Box::new(lt),
+            };
+        }
+        lt
+    }
+    fn map_n(n: usize) -> LogicalType {
+        let mut lt = LogicalType::Utf8;
+        for _ in 0..n {
+            lt = LogicalType::Map {
+                value: Box::new(lt),
+                nullable: false,
+            };
+        }
+        lt
+    }
+    fn table_n(n: usize) -> LogicalType {
+        let mut lt = LogicalType::Utf8;
+        for i in 0..n {
+            lt = LogicalType::Table {
+                fields: vec![ColumnSpec::new(format!("f{i}"), lt, true, "F.")],
+            };
+        }
+        lt
+    }
+
+    for lt in [
+        list_n(MAX_NESTING_DEPTH),
+        map_n(MAX_NESTING_DEPTH),
+        table_n(MAX_NESTING_DEPTH),
+    ] {
+        assert!(
+            to_arrow_type(&lt).is_ok(),
+            "depth 16 must convert: {}",
+            lt.as_str()
+        );
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![col("c", lt, false)],
+        };
+        let validator = Validator::strict(&spec).expect("depth 16 spec must be valid");
+        let schema = to_arrow_schema(&spec).unwrap();
+        validator
+            .with_stamp(schema_seal::StampPolicy::Ignore)
+            .validate(&schema)
+            .expect("depth 16 schema must validate");
+    }
+    for lt in [
+        list_n(MAX_NESTING_DEPTH + 1),
+        map_n(MAX_NESTING_DEPTH + 1),
+        table_n(MAX_NESTING_DEPTH + 1),
+    ] {
+        assert!(to_arrow_type(&lt).is_err(), "depth 17 must not convert");
+        let spec = TableSchema {
+            id: "demo".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![col("c", lt, false)],
+        };
+        assert!(
+            Validator::strict(&spec).is_err(),
+            "depth 17 spec must be rejected"
+        );
+    }
+}
+
+#[test]
+fn schema_validation_rejects_list_and_map_dtype_mismatches() {
+    use schema_seal::arrow_schema::{DataType, Field};
+    use std::sync::Arc;
+
+    // List: wrong container, wrong element name, nullable element.
+    let list = || LogicalType::List {
+        element: Box::new(LogicalType::UInt64),
+    };
+    let err = validate_one(list(), struct_dt(vec![]), false).unwrap_err();
+    assert!(err.contains("expected List"), "{err}");
+
+    let err = validate_one(
+        list(),
+        DataType::List(Arc::new(Field::new("item", DataType::UInt64, false))),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("expected list element field `element`, got `item`"),
+        "{err}"
+    );
+
+    let err = validate_one(
+        list(),
+        DataType::List(Arc::new(Field::new("element", DataType::UInt64, true))),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("list element must be non-nullable"), "{err}");
+
+    // Map: one case per structural guard, in walker order.
+    let map = || LogicalType::Map {
+        value: Box::new(LogicalType::UInt64),
+        nullable: false,
+    };
+    let entries =
+        |key: (&str, DataType, bool), value: (&str, DataType, bool)| struct_dt(vec![key, value]);
+    let ok_entries = || {
+        entries(
+            ("key", DataType::Utf8, false),
+            ("value", DataType::UInt64, false),
+        )
+    };
+
+    let err = validate_one(map(), DataType::Utf8, false).unwrap_err();
+    assert!(err.contains("expected Map"), "{err}");
+
+    let err = validate_one(map(), map_dt("entries", true, ok_entries()), false).unwrap_err();
+    assert!(
+        err.contains("map entries field must be non-nullable"),
+        "{err}"
+    );
+
+    let err = validate_one(map(), map_dt("entry", false, ok_entries()), false).unwrap_err();
+    assert!(
+        err.contains("expected map entries field `entries`, got `entry`"),
+        "{err}"
+    );
+
+    let err = validate_one(map(), map_dt("entries", false, DataType::Utf8), false).unwrap_err();
+    assert!(
+        err.contains("expected map entries struct with 2 fields (key, value), got Utf8"),
+        "{err}"
+    );
+
+    let err = validate_one(
+        map(),
+        map_dt(
+            "entries",
+            false,
+            struct_dt(vec![("key", DataType::Utf8, false)]),
+        ),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("got 1 field(s)"), "{err}");
+
+    let err = validate_one(
+        map(),
+        map_dt(
+            "entries",
+            false,
+            entries(
+                ("k", DataType::Utf8, false),
+                ("value", DataType::UInt64, false),
+            ),
+        ),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("expected map key field `key`, got `k`"),
+        "{err}"
+    );
+
+    let err = validate_one(
+        map(),
+        map_dt(
+            "entries",
+            false,
+            entries(
+                ("key", DataType::Utf8, true),
+                ("value", DataType::UInt64, false),
+            ),
+        ),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("map key must be non-nullable"), "{err}");
+
+    let err = validate_one(
+        map(),
+        map_dt(
+            "entries",
+            false,
+            entries(
+                ("key", DataType::Int64, false),
+                ("value", DataType::UInt64, false),
+            ),
+        ),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("expected map key Utf8, got Int64"), "{err}");
+
+    let err = validate_one(
+        map(),
+        map_dt(
+            "entries",
+            false,
+            entries(
+                ("key", DataType::Utf8, false),
+                ("val", DataType::UInt64, false),
+            ),
+        ),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("expected map value field `value`, got `val`"),
+        "{err}"
+    );
+
+    let err = validate_one(
+        map(),
+        map_dt(
+            "entries",
+            false,
+            entries(
+                ("key", DataType::Utf8, false),
+                ("value", DataType::UInt64, true),
+            ),
+        ),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("map value nullability mismatch (expected false, got true)"),
+        "{err}"
+    );
+
+    // Alternate producer spellings still validate.
+    let alt = map_dt(
+        "key_value",
+        false,
+        entries(
+            ("keys", DataType::Utf8, false),
+            ("values", DataType::UInt64, false),
+        ),
+    );
+    validate_one(map(), alt, false).unwrap();
 }
 
 fn col(name: &str, lt: LogicalType, nullable: bool) -> ColumnSpec {

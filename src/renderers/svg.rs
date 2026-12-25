@@ -873,4 +873,48 @@ mod tests {
         assert_eq!(table_label_within(&one, 3, 9), "…");
         assert_eq!(table_label_within(&[], 3, 8), "table()");
     }
+
+    #[test]
+    fn tiny_label_budgets_collapse_to_ellipsis_or_empty() {
+        // Budgets below the ellipsis width (3 bytes) collapse to the
+        // empty string rather than a partial multi-byte char.
+        assert_eq!(ellipsis_within(2), "");
+        assert_eq!(label_within(&LogicalType::Utf8, 3, 2), "");
+        assert_eq!(table_label_within(&[], 3, 2), "");
+
+        // A container whose `kind(` prefix alone fills the budget
+        // collapses to `…` (or empty when even that cannot fit).
+        let list = LogicalType::List {
+            element: Box::new(LogicalType::Utf8),
+        };
+        assert_eq!(label_within(&list, 1, 6), "…");
+        assert_eq!(label_within(&list, 1, 2), "");
+
+        // Header summary: a first field name longer than the whole
+        // budget is acknowledged with `…` alone, never dropped
+        // silently or cut mid-token.
+        let long_first = vec![ColumnSpec::new_without_description(
+            "n".repeat(50),
+            LogicalType::Utf8,
+            true,
+        )];
+        assert_eq!(table_names_label(&long_first), "table(…)");
+        assert_eq!(
+            label_within(&LogicalType::Table { fields: long_first }, 3, 56),
+            "table(…)"
+        );
+
+        // More than four short fields all fit: the marker for the
+        // unshown fifth field is appended after the loop.
+        let five_short: Vec<ColumnSpec> = (0..5)
+            .map(|i| ColumnSpec::new_without_description(format!("f{i}"), LogicalType::Utf8, true))
+            .collect();
+        let label = table_label_within(&five_short, 3, MAX_LABEL_BYTES);
+        assert!(label.ends_with(", …)"), "fifth field marked: {label}");
+        assert_eq!(
+            label.matches(": utf8").count(),
+            4,
+            "four fields shown: {label}"
+        );
+    }
 }

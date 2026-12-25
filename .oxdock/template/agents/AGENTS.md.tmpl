@@ -141,9 +141,12 @@ trailing comment, matching the other SHA-pinned actions), its
 `version` input is the tag (with `product: oxdock-render`), and a
 verify step checks the installed binary against the checked-in
 digest before the renderer runs, so a replaced release asset fails
-closed. Bump the renderer by editing `render-pin.json` only
-(tag + action commit for that tag + binary digest of its extracted
-`oxdock-render`), then re-render.
+closed. The pre-render hook bumps `render-pin.json` to the running
+`oxdock-render` release whenever it differs on a Unix host
+(fetching the tag's action commit and the Linux binary digest via
+`gh`; Windows renders skip the bump), so upgrading the local
+binary and re-rendering moves the pin. Review the diff
+and commit the pin together with the rendered workflow.
 Without the binary the render step fails closed (the shell
 reports the missing executable). It is not a Cargo dependency,
 so `cargo test`/`clippy` never need it.

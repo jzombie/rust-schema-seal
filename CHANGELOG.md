@@ -29,22 +29,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read-only gates. `testing::check_lock` verifies with a
   `&VerifyingKey` only — no private key, no timestamp, no env vars.
 
-### Breaking
+### Changed
 
-- `testing::check_lock`: signature changed from
+- [breaking] `testing::check_lock`: signature changed from
   `(path, expected, &SigningKey, sealed_at)` (with minting gated on
   the `SCHEMA_SEAL_MINT` env var) to `(path, expected,
   &VerifyingKey)` read-only verification. Minting is now crate-root
   `mint_lock`; the `SCHEMA_SEAL_MINT` env var is gone.
-- `testing::mint_lock`, `testing::dump_specs_to_dir`, and
-  `testing::lockfile_path` moved to the crate root
+- [breaking] `testing::mint_lock`, `testing::dump_specs_to_dir`,
+  and `testing::lockfile_path` moved to the crate root
   (`schema_seal::mint_lock`, `schema_seal::dump_specs_to_dir`,
   `schema_seal::lockfile_path`); no re-exports remain under
   `testing`.
-- `dump_specs_to_dir` error type changed from `String` to
-  `SealError`.
-- `LogicalType` gains the `Map` variant (crate-minor for 0.x), so
-  downstream exhaustive matches on `LogicalType` must add an arm.
+- [breaking] `dump_specs_to_dir` error type changed from `String`
+  to `SealError`.
+- [breaking] `LogicalType` gains the `Map` variant (crate-minor
+  for 0.x), so downstream exhaustive matches on `LogicalType` must
+  add an arm.
 
 ## [0.3.0] - 2026-12-16
 

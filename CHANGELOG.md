@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TableSchema` values and signed lockfiles; `testing` contains only
   read-only gates. `testing::check_lock` verifies with a
   `&VerifyingKey` only — no private key, no timestamp, no env vars.
+  `mint_lock` is idempotent on unchanged schemas: when the existing
+  lockfile already covers exactly the expected schema, the verified
+  seal is returned without rewriting, so generator re-runs over
+  several schemas only write the ones that changed.
 
 ### Changed
 
@@ -46,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [breaking] `LogicalType` gains the `Map` variant (crate-minor
   for 0.x), so downstream exhaustive matches on `LogicalType` must
   add an arm.
+- [breaking] `SealError::Io(String)` is a new variant (file I/O
+  failures from `mint_lock` / `dump_specs_to_dir`), so downstream
+  exhaustive matches on `SealError` must add an arm.
 
 ## [0.3.0] - 2026-12-16
 

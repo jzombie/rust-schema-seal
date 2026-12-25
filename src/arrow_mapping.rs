@@ -440,38 +440,14 @@ fn validation_failure(path: impl Into<String>, message: impl Into<String>) -> Va
     }
 }
 
-/// Expected `DataType` for one column under `mapper` (`Custom` defaults
-/// to `Utf8` when the mapper returns `None`). Shared by schema and batch
-/// validation so schemas derived via `*_with_custom` converters validate
-/// through the same mapper that derived them.
-fn expected_data_type<M: CustomTypeMapper>(
-    spec: &TableSchema,
-    column: &ColumnSpec,
-    mapper: &M,
-) -> Result<DataType, ValidationFailure> {
-    to_arrow_type_with_custom(&column.logical_type, |name, params| {
-        mapper.map_custom(name, params)
-    })
-    .map_err(|e| validation_failure(column.name.clone(), format!("spec `{}`: {e}", spec.id)))
-}
-
 fn check_field<M: CustomTypeMapper>(
-    spec: &TableSchema,
     column: &ColumnSpec,
     actual: &Field,
     mapper: &M,
+    mode: ValidationMode,
 ) -> Result<(), ValidationFailure> {
-    let expected = expected_data_type(spec, column, mapper)?;
-    if actual.data_type() != &expected {
-        return Err(validation_failure(
-            column.name.clone(),
-            format!(
-                "column `{}` expected {expected:?}, got {:?}",
-                column.name,
-                actual.data_type()
-            ),
-        ));
-    }
+    // Over-depth/unmappable specs fail inside the structural walk
+    // below (container-arm depth guards; scalar conversion errors).
     if actual.is_nullable() != column.nullable {
         return Err(validation_failure(
             column.name.clone(),
@@ -483,7 +459,314 @@ fn check_field<M: CustomTypeMapper>(
             ),
         ));
     }
-    Ok(())
+    check_logical_dtype(
+        &column.name,
+        &column.logical_type,
+        actual.data_type(),
+        mode,
+        mapper,
+        0,
+    )
+}
+
+fn dtype_mismatch<M: CustomTypeMapper>(
+    path: &str,
+    lt: &LogicalType,
+    actual: &DataType,
+    mapper: &M,
+) -> ValidationFailure {
+    match to_arrow_type_with_custom(lt, |name, params| mapper.map_custom(name, params)) {
+        Ok(expected) => validation_failure(
+            path.to_string(),
+            format!("column `{path}` expected {expected:?}, got {actual:?}"),
+        ),
+        Err(e) => validation_failure(path.to_string(), e.to_string()),
+    }
+}
+
+/// Structural `LogicalType` → `DataType` matcher shared by schema
+/// validation and batch building. Scalars compare by exact derived
+/// `DataType` (mapper-aware). Containers recurse:
+///
+/// * `Table` → `Struct`: strict mode requires the exact field list
+///   (names, order, nullability); open mode tolerates extra fields
+///   and missing nullable fields (survivors keep relative order),
+///   mirroring JSON open validation and the top-level open rules.
+/// * `List` → `List`: the element field must be named `element` and
+///   non-nullable (element nullability is not modeled).
+/// * `Map` → `Map`: `keys_sorted` is ignored (key order is data, not
+///   a contract, and sorted producers are valid); the entries field
+///   must be non-nullable and named `entries`/`key_value` over a
+///   2-field struct whose fields are positional — `key`/`keys`
+///   (`Utf8`, non-nullable) then `value`/`values` (nullability equal
+///   to the map's `nullable` flag) — recursing into the value type.
+///   Standard Arrow builders and Parquet readers without embedded
+///   `ARROW:schema` metadata use those alternate names, so exact
+///   `DataType` equality would reject valid producer output.
+///
+/// Field metadata is ignored (advisory descriptions).
+pub(crate) fn check_logical_dtype<M: CustomTypeMapper>(
+    path: &str,
+    lt: &LogicalType,
+    actual: &DataType,
+    mode: ValidationMode,
+    mapper: &M,
+    depth: usize,
+) -> Result<(), ValidationFailure> {
+    // The depth bound is enforced on container entry (below), so a
+    // 17th container fails immediately even when it has no children
+    // to recurse into (e.g. an empty `Table` against an empty struct).
+    let depth_err = |d: usize| {
+        validation_failure(
+            path.to_string(),
+            format!("nesting depth {d} exceeds max {MAX_NESTING_DEPTH}"),
+        )
+    };
+    match lt {
+        LogicalType::Table { fields } => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(depth_err(depth + 1));
+            }
+            let DataType::Struct(actual_fields) = actual else {
+                return Err(dtype_mismatch(path, lt, actual, mapper));
+            };
+            match mode {
+                ValidationMode::Strict => {
+                    if actual_fields.len() != fields.len() {
+                        return Err(dtype_mismatch(path, lt, actual, mapper));
+                    }
+                    for (field, actual_field) in fields.iter().zip(actual_fields.iter()) {
+                        let fp = format!("{path}.{}", field.name);
+                        if actual_field.name() != &field.name {
+                            return Err(validation_failure(
+                                fp.clone(),
+                                format!(
+                                    "column `{fp}` expected field `{}`, got `{}`",
+                                    field.name,
+                                    actual_field.name()
+                                ),
+                            ));
+                        }
+                        if actual_field.is_nullable() != field.nullable {
+                            return Err(validation_failure(
+                                fp.clone(),
+                                format!(
+                                    "column `{fp}` nullability mismatch (expected field nullable={}, got {})",
+                                    field.nullable,
+                                    actual_field.is_nullable()
+                                ),
+                            ));
+                        }
+                        check_logical_dtype(
+                            &fp,
+                            &field.logical_type,
+                            actual_field.data_type(),
+                            mode,
+                            mapper,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                ValidationMode::Open => {
+                    let mut last_idx: Option<usize> = None;
+                    for field in fields {
+                        let fp = format!("{path}.{}", field.name);
+                        let mut matches = actual_fields
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.name() == &field.name);
+                        let Some((idx, actual_field)) = matches.next() else {
+                            if field.nullable {
+                                continue;
+                            }
+                            return Err(validation_failure(
+                                fp.clone(),
+                                format!(
+                                    "column `{fp}` expected field `{}` exactly once: not found",
+                                    field.name
+                                ),
+                            ));
+                        };
+                        if matches.next().is_some() {
+                            return Err(validation_failure(
+                                fp.clone(),
+                                format!(
+                                    "column `{fp}` expected field `{}` exactly once: duplicate field",
+                                    field.name
+                                ),
+                            ));
+                        }
+                        if actual_field.is_nullable() != field.nullable {
+                            return Err(validation_failure(
+                                fp.clone(),
+                                format!(
+                                    "column `{fp}` nullability mismatch (expected field nullable={}, got {})",
+                                    field.nullable,
+                                    actual_field.is_nullable()
+                                ),
+                            ));
+                        }
+                        if last_idx.is_some_and(|last| idx < last) {
+                            return Err(validation_failure(
+                                fp.clone(),
+                                format!("column `{fp}` out of order"),
+                            ));
+                        }
+                        last_idx = Some(idx);
+                        check_logical_dtype(
+                            &fp,
+                            &field.logical_type,
+                            actual_field.data_type(),
+                            mode,
+                            mapper,
+                            depth + 1,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        LogicalType::List { element } => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(depth_err(depth + 1));
+            }
+            let DataType::List(actual_field) = actual else {
+                return Err(dtype_mismatch(path, lt, actual, mapper));
+            };
+            if actual_field.name() != "element" {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected list element field `element`, got `{}`",
+                        actual_field.name()
+                    ),
+                ));
+            }
+            if actual_field.is_nullable() {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!("column `{path}` list element must be non-nullable"),
+                ));
+            }
+            check_logical_dtype(
+                path,
+                element,
+                actual_field.data_type(),
+                mode,
+                mapper,
+                depth + 1,
+            )
+        }
+        LogicalType::Map { value, nullable } => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(depth_err(depth + 1));
+            }
+            let DataType::Map(entries_field, _keys_sorted) = actual else {
+                return Err(dtype_mismatch(path, lt, actual, mapper));
+            };
+            if entries_field.is_nullable() {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!("column `{path}` map entries field must be non-nullable"),
+                ));
+            }
+            if !matches!(entries_field.name().as_str(), "entries" | "key_value") {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected map entries field `entries`, got `{}`",
+                        entries_field.name()
+                    ),
+                ));
+            }
+            let DataType::Struct(entries) = entries_field.data_type() else {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected map entries struct with 2 fields (key, value), got {:?}",
+                        entries_field.data_type()
+                    ),
+                ));
+            };
+            if entries.len() != 2 {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected map entries struct with 2 fields (key, value), got {} field(s)",
+                        entries.len()
+                    ),
+                ));
+            }
+            let (key_field, value_field) = (&entries[0], &entries[1]);
+            if !matches!(key_field.name().as_str(), "key" | "keys") {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected map key field `key`, got `{}`",
+                        key_field.name()
+                    ),
+                ));
+            }
+            if key_field.is_nullable() {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!("column `{path}` map key must be non-nullable"),
+                ));
+            }
+            if key_field.data_type() != &DataType::Utf8 {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected map key Utf8, got {:?}",
+                        key_field.data_type()
+                    ),
+                ));
+            }
+            if !matches!(value_field.name().as_str(), "value" | "values") {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` expected map value field `value`, got `{}`",
+                        value_field.name()
+                    ),
+                ));
+            }
+            if value_field.is_nullable() != *nullable {
+                return Err(validation_failure(
+                    path.to_string(),
+                    format!(
+                        "column `{path}` map value nullability mismatch (expected {}, got {})",
+                        nullable,
+                        value_field.is_nullable()
+                    ),
+                ));
+            }
+            check_logical_dtype(
+                path,
+                value,
+                value_field.data_type(),
+                mode,
+                mapper,
+                depth + 1,
+            )
+        }
+        _ => {
+            if depth > MAX_NESTING_DEPTH {
+                return Err(depth_err(depth));
+            }
+            let expected =
+                to_arrow_type_with_custom(lt, |name, params| mapper.map_custom(name, params))
+                    .map_err(|e| validation_failure(path.to_string(), e.to_string()))?;
+            if actual == &expected {
+                Ok(())
+            } else {
+                Err(validation_failure(
+                    path.to_string(),
+                    format!("column `{path}` expected {expected:?}, got {actual:?}"),
+                ))
+            }
+        }
+    }
 }
 
 /// Schema walker behind `Validate<ArrowSchema>` / `Validate<Stamped<..>>`
@@ -538,7 +821,7 @@ pub(crate) fn validate_arrow_schema_inner<M: CustomTypeMapper>(
                             ),
                         ));
                     }
-                    check_field(spec, column, actual_field, mapper)?;
+                    check_field(column, actual_field, mapper, mode)?;
                 }
             } else {
                 for column in &spec.columns {
@@ -560,7 +843,7 @@ pub(crate) fn validate_arrow_schema_inner<M: CustomTypeMapper>(
                             ),
                         ));
                     }
-                    check_field(spec, column, actual_field, mapper)?;
+                    check_field(column, actual_field, mapper, mode)?;
                 }
             }
         }
@@ -598,7 +881,7 @@ pub(crate) fn validate_arrow_schema_inner<M: CustomTypeMapper>(
                         ),
                     ));
                 }
-                check_field(spec, column, actual_field, mapper)?;
+                check_field(column, actual_field, mapper, mode)?;
                 if spec.order_significant {
                     if last_idx.is_some_and(|last| idx < last) {
                         return Err(validation_failure(
@@ -1425,19 +1708,28 @@ mod tests {
     }
 
     #[test]
-    fn expected_data_type_surfaces_over_depth_conversion_errors() {
+    fn check_logical_dtype_rejects_seventeenth_container_even_when_empty() {
         // Unreachable through `Validator` (construction rejects over-deep
-        // specs), so call the shared helper directly: the conversion
-        // error must surface as a `ValidationFailure`, not a panic.
-        let spec = seal_spec(true);
-        let mut deep = LogicalType::Utf8;
-        for _ in 0..=crate::MAX_NESTING_DEPTH {
-            deep = LogicalType::List {
-                element: Box::new(deep),
+        // specs), so call the structural matcher directly: a 17th-level
+        // empty `Table` must fail on the container-entry depth guard,
+        // not slip through zero loop iterations against an empty struct.
+        let mut lt = LogicalType::Table { fields: vec![] };
+        let mut dt = DataType::Struct(arrow_schema::Fields::empty());
+        for _ in 0..crate::MAX_NESTING_DEPTH {
+            lt = LogicalType::List {
+                element: Box::new(lt),
             };
+            dt = DataType::List(Arc::new(Field::new("element", dt, false)));
         }
-        let column = col("deep", deep);
-        let err = expected_data_type(&spec, &column, &crate::DefaultMapper).unwrap_err();
+        let err = check_logical_dtype(
+            "deep",
+            &lt,
+            &dt,
+            ValidationMode::Strict,
+            &crate::DefaultMapper,
+            0,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 }

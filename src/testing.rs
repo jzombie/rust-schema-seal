@@ -139,8 +139,12 @@ fn is_canonical_version_str(s: &str) -> bool {
 pub fn assert_lockfiles_match(specs: &[TableSchema], dir: &Path) {
     for spec in specs {
         let path = lockfile_path(dir, spec);
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| panic!("read {} (dump it, then commit it)", path.display()));
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!(
+                "read {} (dump via schema_seal::dump_specs_to_dir, then commit it)",
+                path.display()
+            )
+        });
         let committed: TableSchema = serde_json::from_str(&raw)
             .unwrap_or_else(|_| panic!("parse {} (not valid TableSchema JSON)", path.display()));
         assert_eq!(
@@ -394,7 +398,8 @@ mod keyless_tests {
         let dir = tmpdir("chain");
         dump_specs_to_dir(&[spec("s", "1", false)], &dir).unwrap();
         let mut v2 = spec("s", "2", false);
-        v2.columns.clear();
+        // Valid shape (dump validates), breaking diff: `a` removed.
+        v2.columns = vec![ColumnSpec::new("b", LogicalType::Utf8, false, "B.")];
         dump_specs_to_dir(&[v2], &dir).unwrap();
         let bad = std::panic::catch_unwind(|| assert_chain_compatible(&dir));
         assert!(bad.is_err(), "removed column across versions must fail");
@@ -478,6 +483,46 @@ mod keyless_tests {
         mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
         assert!(path.is_file(), "mint must write the lockfile");
         check_lock(&path, &expected, &sk.verifying_key()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mint_lock_rerun_is_idempotent_and_dump_validates() {
+        let dir = tmpdir("mintidem");
+        let path = dir.join("s.v1.sealed.json");
+        let sk = SigningKey::generate(&mut rand::rng());
+        let expected = spec("s", "1", false);
+        let first = mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
+        let bytes_after_first = std::fs::read_to_string(&path).unwrap();
+        // Re-running the generator unchanged (same version AND same
+        // timestamp) is a no-op hit, not a seal_next failure.
+        let second = mint_lock(&path, &expected, &sk, "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(first.to_json_pretty(), second.to_json_pretty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes_after_first);
+        check_lock(&path, &expected, &sk.verifying_key()).unwrap();
+
+        // A malformed caller timestamp is rejected even though the
+        // unchanged-schema hit would otherwise return early.
+        assert!(matches!(
+            mint_lock(&path, &expected, &sk, "not-a-timestamp").unwrap_err(),
+            crate::SealError::BadTimestamp(_)
+        ));
+
+        // dump validates before writing: non-canonical version and
+        // path-traversal ids are rejected and write nothing.
+        assert!(dump_specs_to_dir(&[spec("s", "01", false)], &dir).is_err());
+        let traversal = spec("../evil", "1", false);
+        assert!(dump_specs_to_dir(&[traversal], &dir).is_err());
+        // Windows escapes (`:` drive prefix / ADS) are rejected too.
+        assert!(dump_specs_to_dir(&[spec("C:evil", "1", false)], &dir).is_err());
+        assert!(dump_specs_to_dir(&[spec("foo:bar", "1", false)], &dir).is_err());
+        // Duplicate (id, version) pairs must not clobber each other.
+        let dup = spec("s", "1", false);
+        assert!(dump_specs_to_dir(&[dup.clone(), dup], &dir).is_err());
+        assert!(
+            !dir.parent().unwrap().join("evil.v1.json").exists(),
+            "traversal must not escape the dump dir"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

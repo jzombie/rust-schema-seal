@@ -64,12 +64,130 @@ fn random_logical_types_convert_or_reject_never_panic() {
         if let Ok(arrow_schema) = to_arrow_schema(&spec) {
             assert!(mapped.is_ok(), "schema mapping and type mapping agree");
             if let Ok(validator) = Validator::strict(&spec) {
-                let _ = validator
+                validator
                     .with_stamp(schema_seal::StampPolicy::Ignore)
-                    .validate(&arrow_schema);
+                    .validate(&arrow_schema)
+                    .expect("to_arrow_schema output must validate");
             }
         }
     }
+}
+
+#[test]
+fn arrow_map_schema_tolerates_producer_names_sorted_and_open_evolution() {
+    use schema_seal::arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use schema_seal::StampPolicy;
+
+    // Required-value map: alternate producer spellings and sorted
+    // maps validate; a nullable value field does not.
+    let spec = TableSchema {
+        id: "maps".into(),
+        version: "1".into(),
+        description: None,
+        order_significant: true,
+        columns: vec![col(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: false,
+            },
+            true,
+        )],
+    };
+    let validator = Validator::strict(&spec)
+        .unwrap()
+        .with_stamp(StampPolicy::Ignore);
+    for (entries, key, value, sorted) in [
+        ("entries", "key", "value", false),
+        ("key_value", "keys", "values", true),
+    ] {
+        let field = Field::new_map(
+            "languages",
+            entries,
+            Field::new(key, DataType::Utf8, false),
+            Field::new(value, DataType::UInt64, false),
+            sorted,
+            true,
+        );
+        validator
+            .validate(&ArrowSchema::new(vec![field]))
+            .unwrap_or_else(|e| panic!("{entries}/{key}/{value} sorted={sorted}: {e}"));
+    }
+    let bad_value = Field::new_map(
+        "languages",
+        "key_value",
+        Field::new("keys", DataType::Utf8, false),
+        Field::new("values", DataType::UInt64, true),
+        true,
+        true,
+    );
+    assert!(validator
+        .validate(&ArrowSchema::new(vec![bad_value]))
+        .is_err());
+
+    // Open mode recurses into Map<Table> values: extra reader-side
+    // struct fields and omitted nullable fields are tolerated;
+    // strict mode rejects both.
+    let open_spec = TableSchema {
+        columns: vec![col(
+            "m",
+            LogicalType::Map {
+                value: Box::new(LogicalType::Table {
+                    fields: vec![
+                        col("street", LogicalType::Utf8, true),
+                        col("zip", LogicalType::Utf8, false),
+                    ],
+                }),
+                nullable: false,
+            },
+            true,
+        )],
+        ..spec.clone()
+    };
+    let open = Validator::open(&open_spec)
+        .unwrap()
+        .with_stamp(StampPolicy::Ignore);
+    let strict = Validator::strict(&open_spec)
+        .unwrap()
+        .with_stamp(StampPolicy::Ignore);
+    let with_extra = Field::new_map(
+        "m",
+        "key_value",
+        Field::new("keys", DataType::Utf8, false),
+        Field::new(
+            "values",
+            DataType::Struct(
+                vec![
+                    Field::new("street", DataType::Utf8, true),
+                    Field::new("zip", DataType::Utf8, false),
+                    Field::new("future", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            false,
+        ),
+        true,
+        true,
+    );
+    let schema = ArrowSchema::new(vec![with_extra]);
+    open.validate(&schema).unwrap();
+    assert!(strict.validate(&schema).is_err());
+
+    let missing_nullable = Field::new_map(
+        "m",
+        "entries",
+        Field::new("key", DataType::Utf8, false),
+        Field::new(
+            "value",
+            DataType::Struct(vec![Field::new("zip", DataType::Utf8, false)].into()),
+            false,
+        ),
+        false,
+        true,
+    );
+    let schema = ArrowSchema::new(vec![missing_nullable]);
+    open.validate(&schema).unwrap();
+    assert!(strict.validate(&schema).is_err());
 }
 
 fn col(name: &str, lt: LogicalType, nullable: bool) -> ColumnSpec {
@@ -269,6 +387,61 @@ mod batch {
         let values: ArrayRef = Arc::new(list_builder.finish()) as ArrayRef;
         let schema = Arc::new(to_arrow_schema(&spec).unwrap());
         let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+        let validator = Validator::strict(&spec)
+            .unwrap()
+            .with_stamp(StampPolicy::Ignore);
+        validator.validate(&batch).unwrap();
+    }
+
+    #[test]
+    fn map_builder_batch_with_producer_names_validates() {
+        use arrow_array::builder::{MapBuilder, MapFieldNames, StringBuilder, UInt64Builder};
+
+        // A batch built with standard Arrow builders under producer
+        // field names (`key_value`/`keys`/`values`) validates against
+        // its own schema (the Parquet-without-embedded-schema shape).
+        let spec = TableSchema {
+            id: "maps".into(),
+            version: "1".into(),
+            description: None,
+            order_significant: true,
+            columns: vec![col(
+                "languages",
+                LogicalType::Map {
+                    value: Box::new(LogicalType::UInt64),
+                    nullable: false,
+                },
+                true,
+            )],
+        };
+        let mut builder = MapBuilder::new(
+            Some(MapFieldNames {
+                entry: "key_value".into(),
+                key: "keys".into(),
+                value: "values".into(),
+            }),
+            StringBuilder::new(),
+            UInt64Builder::new(),
+        )
+        .with_values_field(Field::new("values", DataType::UInt64, false));
+        builder.keys().append_value("Rust");
+        builder.values().append_value(918234);
+        builder.append(true).unwrap();
+        builder.keys().append_value("Go");
+        builder.values().append_value(7);
+        builder.append(true).unwrap();
+        let map = builder.finish();
+        let schema = Arc::new(schema_seal::arrow_schema::Schema::new(vec![
+            Field::new_map(
+                "languages",
+                "key_value",
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::UInt64, false),
+                false,
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(map) as ArrayRef]).unwrap();
         let validator = Validator::strict(&spec)
             .unwrap()
             .with_stamp(StampPolicy::Ignore);

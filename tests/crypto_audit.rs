@@ -134,6 +134,36 @@ fn gate3_tampering_with_any_envelope_field_breaks_verify() {
     ));
 }
 
+#[test]
+fn gate3_explicit_default_nullable_canonicalizes_and_verifies() {
+    // `"nullable": false` is omitted from canonical bytes; an on-disk
+    // explicit default deserializes to the same canonical schema and
+    // verifies (SPEC §1), while flipping it to `true` is a semantic
+    // change and breaks the signature.
+    let sk = signing_key();
+    let vk = sk.verifying_key();
+    let mut schema = spec("1");
+    schema.columns[0].logical_type = LogicalType::Map {
+        value: Box::new(LogicalType::UInt64),
+        nullable: false,
+    };
+    let sealed = seal_at(schema, "2026-01-01T00:00:00Z");
+    let fp = sealed.unverified_schema().fingerprint_hex();
+
+    let mut value: serde_json::Value = serde_json::from_str(&sealed.to_json_pretty()).unwrap();
+    value["schema"]["columns"][0]["logical_type"]["map"]["nullable"] = serde_json::json!(false);
+    let explicit = SealedFile::from_json(&value.to_string()).unwrap();
+    assert_eq!(explicit.unverified_schema().fingerprint_hex(), fp);
+    explicit.verify(&vk).unwrap();
+
+    value["schema"]["columns"][0]["logical_type"]["map"]["nullable"] = serde_json::json!(true);
+    let flipped = SealedFile::from_json(&value.to_string()).unwrap();
+    assert!(matches!(
+        flipped.verify(&vk),
+        Err(SealError::BadSignature(_))
+    ));
+}
+
 // ── Gate 4: strict verification, weak keys rejected ───────────────────────
 
 #[test]

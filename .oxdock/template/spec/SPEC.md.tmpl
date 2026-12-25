@@ -37,7 +37,13 @@ Identifiers use the prose form `TableSchema`, `ColumnSpec`, `SealedFile`.
   sorted keys), and map sorting uses UTF-8 bytes (not UTF-16 code units;
   the orders differ for astral characters such as U+E000 vs U+1F600).
   Tagged `canonical: "v1"` implicitly by crate version; a canonicalization
-  change requires a crate major bump.
+  change requires a crate major bump. Fields omitted from canonical bytes
+  (see §3 omission rules) MAY appear explicitly with their default value
+  on disk (e.g. `"nullable": false` on a `Map`): deserialization
+  canonicalizes them (re-serialization omits them again) before
+  fingerprint and signature verification, so explicit defaults
+  authenticate identically to the omitted form and carry no semantic
+  difference.
 * **Fingerprint**: lowercase hex SHA-256 of `canonical_bytes`
   (64 ASCII characters). Verifiers MUST recompute the fingerprint directly
   from `canonical_bytes` and MUST NOT trust a stored digest.
@@ -116,7 +122,8 @@ fingerprint is a pure function of the logical contract.
 decimal128(p,s) | decimal256(p,s) | utf8 | large_utf8 | binary |
 large_binary | date32/64 | time32_seconds/millis | time64_micros/nanos |
 timestamp_seconds/millis/micros/nanos_utc | duration_seconds/millis/micros/nanos |
-interval_year_month/day_time/month_day_nano | table(fields) | list(element) | map(value)`
+interval_year_month/day_time/month_day_nano | table(fields) | list(element) |
+map(utf8, value) / map(utf8, value?)`
 
 ### Wire forms
 
@@ -149,8 +156,8 @@ duplicate keys within a single row are rejected.
 
 ### Omission rules
 
-An empty `params` map, an empty `attrs` map, and `None` descriptions MUST be
-omitted from canonical bytes.
+An empty `params` map, an empty `attrs` map, `None` descriptions, and a
+`Map`'s `nullable` flag when `false` MUST be omitted from canonical bytes.
 
 ### Validation (seal time)
 

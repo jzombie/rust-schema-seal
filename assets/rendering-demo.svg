@@ -34,7 +34,7 @@
   <g>
   <rect x="28" y="196" width="624" height="186" rx="8" class="mid"/>
   <title>Address.</title>
-  <text x="42" y="220" class="col">address <tspan class="type">: table { street, zip } (nullable)</tspan></text>
+  <text x="42" y="220" class="col">address <tspan class="type">: table(street, zip) (nullable)</tspan></text>
   <text x="42" y="236" class="desc">Address.</text>
   <rect x="48" y="244" width="150" height="22" rx="11" fill="#0969da"/>
   <text x="123" y="259" text-anchor="middle" fill="#ffffff" class="badge">TABLE</text>

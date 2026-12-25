@@ -46,10 +46,12 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-/// Short one-line label for a header row: scalars render `as_str()`,
-/// tables render `table { child, … }` over immediate field names.
-/// Truncation is byte-capped at 55 + `…` on a char boundary, so
-/// multi-byte names (e.g. `é`, `😀`) can never panic `truncate`.
+/// Short one-line label for a header row: scalars render `as_str()`
+/// (byte-truncated at 55 + `…` on a char boundary, so multi-byte
+/// names such as `é`/`😀` can never panic `truncate`), tables render
+/// `table(child, …)` over immediate field names, and list/map labels
+/// are built byte-budgeted by [`bounded_label`] so their closing
+/// parens always balance.
 fn truncate_label(mut s: String) -> String {
     if s.len() > 56 {
         let mut len = 55;
@@ -69,64 +71,196 @@ fn truncate_label(mut s: String) -> String {
 /// silently omitting the container kind and the closing parens.
 const MAX_LABEL_CONTAINER_LEVELS: usize = 3;
 
+/// Byte ceiling for container labels. [`bounded_label`] builds
+/// within this budget segment-by-segment (never byte-chopping the
+/// finished string), so labels stay balanced and self-describing.
+const MAX_LABEL_BYTES: usize = 56;
+
+const ELLIPSIS: &str = "…";
+
+fn ellipsis_within(max: usize) -> String {
+    if max >= ELLIPSIS.len() {
+        ELLIPSIS.into()
+    } else {
+        String::new()
+    }
+}
+
+fn placeholder_within(max: usize, placeholder: &str) -> String {
+    if placeholder.len() <= max {
+        placeholder.into()
+    } else {
+        ellipsis_within(max)
+    }
+}
+
 fn short_label(lt: &LogicalType, depth: usize) -> String {
     match lt {
-        LogicalType::Table { fields } => {
-            let names: Vec<&str> = fields.iter().take(4).map(|f| f.name.as_str()).collect();
-            let mut s = format!("table {{ {} }}", names.join(", "));
-            if fields.len() > 4 {
-                s = format!("table {{ {}, … }}", names.join(", "));
-            }
-            truncate_label(s)
-        }
-        _ => {
+        LogicalType::Table { fields } => table_names_label(fields),
+        LogicalType::List { .. } | LogicalType::Map { .. } => {
             // Schema-relative budget first (like the markdown
             // renderer): containers under `depth` nested tables get
             // the remaining levels, capped by the visible-label limit.
             let budget = MAX_NESTING_DEPTH
                 .saturating_sub(depth)
                 .min(MAX_LABEL_CONTAINER_LEVELS);
-            truncate_label(bounded_label(lt, budget))
+            bounded_label(lt, budget)
+        }
+        _ => truncate_label(lt.as_str()),
+    }
+}
+
+/// Header summary for a `Table` row: immediate field names only
+/// (child rows carry the types), at most four, then `…`. Built
+/// within [`MAX_LABEL_BYTES`] with balanced parens.
+fn table_names_label(fields: &[ColumnSpec]) -> String {
+    const PRE: &str = "table(";
+    let mut avail = MAX_LABEL_BYTES - PRE.len() - 1;
+    let mut out = String::from(PRE);
+    let mut shown = 0usize;
+    let mut truncated = fields.len() > 4;
+    let mut marker_added = false;
+    for (i, field) in fields.iter().take(4).enumerate() {
+        // Reserve the `, …` marker whenever more fields follow, so
+        // unshown fields are never silently dropped without it.
+        let reserve = if i + 1 < fields.len() {
+            2 + ELLIPSIS.len()
+        } else {
+            0
+        };
+        let sep = if shown == 0 { "" } else { ", " };
+        if sep.len() + field.name.len() > avail.saturating_sub(reserve) {
+            truncated = true;
+            if shown == 0 {
+                if avail >= ELLIPSIS.len() {
+                    out.push_str(ELLIPSIS);
+                    marker_added = true;
+                }
+            } else if avail >= sep.len() + ELLIPSIS.len() {
+                out.push_str(sep);
+                out.push_str(ELLIPSIS);
+                marker_added = true;
+            }
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&field.name);
+        avail -= sep.len() + field.name.len();
+        shown += 1;
+    }
+    if truncated && !marker_added && shown > 0 && avail >= 2 + ELLIPSIS.len() {
+        out.push_str(", ");
+        out.push_str(ELLIPSIS);
+    }
+    out.push(')');
+    out
+}
+
+/// Label with at most `budget` container expansions, at most
+/// [`MAX_LABEL_BYTES`] bytes, and always balanced parens: each
+/// segment is bounded by the remaining byte budget (suffixes for
+/// closing parens are reserved by construction), deeper containers
+/// render their `kind(...)` placeholder (mirrors the markdown
+/// renderer's `type_label`), and a segment that cannot fit whole
+/// collapses to `…` rather than being cut mid-token. Inner tables
+/// show at most four `name: type` fields, then `…`, like the header
+/// summary.
+fn bounded_label(lt: &LogicalType, budget: usize) -> String {
+    label_within(lt, budget, MAX_LABEL_BYTES)
+}
+
+fn label_within(lt: &LogicalType, budget: usize, max: usize) -> String {
+    match lt {
+        LogicalType::List { .. } if budget == 0 => placeholder_within(max, "list(...)"),
+        LogicalType::List { element } => {
+            const PRE: &str = "list(";
+            if max <= PRE.len() + 1 {
+                return ellipsis_within(max);
+            }
+            format!(
+                "{PRE}{})",
+                label_within(element, budget - 1, max - PRE.len() - 1)
+            )
+        }
+        LogicalType::Map { .. } if budget == 0 => placeholder_within(max, "map(...)"),
+        LogicalType::Map { value, nullable } => {
+            const PRE: &str = "map(utf8, ";
+            let suffix = if *nullable { "?)" } else { ")" };
+            if max <= PRE.len() + suffix.len() {
+                return ellipsis_within(max);
+            }
+            format!(
+                "{PRE}{}{suffix}",
+                label_within(value, budget - 1, max - PRE.len() - suffix.len())
+            )
+        }
+        LogicalType::Table { .. } if budget == 0 => placeholder_within(max, "table(...)"),
+        LogicalType::Table { fields } => table_label_within(fields, budget, max),
+        _ => {
+            let s = lt.as_str();
+            if s.len() <= max {
+                s
+            } else {
+                ellipsis_within(max)
+            }
         }
     }
 }
 
-/// Label with at most `budget` container expansions; deeper containers
-/// render their `kind(...)` placeholder (mirrors the markdown
-/// renderer's `type_label`), so the result is always balanced and
-/// self-describing. Scalars delegate to `as_str` (exact, unbounded
-/// only through the caller's byte cap). Inner tables show at most
-/// four fields, then `…`, like the header summary.
-fn bounded_label(lt: &LogicalType, budget: usize) -> String {
-    match lt {
-        LogicalType::List { .. } if budget == 0 => "list(...)".into(),
-        LogicalType::List { element } => {
-            format!("list({})", bounded_label(element, budget - 1))
-        }
-        LogicalType::Map { .. } if budget == 0 => "map(...)".into(),
-        LogicalType::Map { value, nullable } => {
-            let inner = bounded_label(value, budget - 1);
-            if *nullable {
-                format!("map(utf8, {inner}?)")
-            } else {
-                format!("map(utf8, {inner})")
-            }
-        }
-        LogicalType::Table { .. } if budget == 0 => "table(...)".into(),
-        LogicalType::Table { fields } => {
-            let inner: Vec<String> = fields
-                .iter()
-                .take(4)
-                .map(|f| format!("{}: {}", f.name, bounded_label(&f.logical_type, budget - 1)))
-                .collect();
-            if fields.len() > 4 {
-                format!("table({}, …)", inner.join(", "))
-            } else {
-                format!("table({})", inner.join(", "))
-            }
-        }
-        _ => lt.as_str(),
+fn table_label_within(fields: &[ColumnSpec], budget: usize, max: usize) -> String {
+    const PRE: &str = "table(";
+    if max <= PRE.len() + 1 {
+        return ellipsis_within(max);
     }
+    let mut avail = max - PRE.len() - 1;
+    // A non-empty table that cannot even hold `…` collapses to the
+    // bare ellipsis rather than misrepresenting itself as `table()`.
+    if !fields.is_empty() && avail < ELLIPSIS.len() {
+        return ellipsis_within(max);
+    }
+    let mut out = String::from(PRE);
+    let mut shown = 0usize;
+    let mut truncated = fields.len() > 4;
+    let mut marker_added = false;
+    for (i, field) in fields.iter().take(4).enumerate() {
+        // Reserve the `, …` marker whenever more fields follow, so
+        // unshown fields are never silently dropped without it.
+        let reserve = if i + 1 < fields.len() {
+            2 + ELLIPSIS.len()
+        } else {
+            0
+        };
+        let avail_for_field = avail.saturating_sub(reserve);
+        let sep = if shown == 0 { "" } else { ", " };
+        let name_prefix = format!("{}: ", field.name);
+        if sep.len() + name_prefix.len() + ELLIPSIS.len() > avail_for_field {
+            truncated = true;
+            if shown == 0 {
+                if avail >= ELLIPSIS.len() {
+                    out.push_str(ELLIPSIS);
+                    marker_added = true;
+                }
+            } else if avail >= sep.len() + ELLIPSIS.len() {
+                out.push_str(sep);
+                out.push_str(ELLIPSIS);
+                marker_added = true;
+            }
+            break;
+        }
+        let inner_budget = avail_for_field - sep.len() - name_prefix.len();
+        let inner = label_within(&field.logical_type, budget - 1, inner_budget);
+        out.push_str(sep);
+        out.push_str(&name_prefix);
+        out.push_str(&inner);
+        avail -= sep.len() + name_prefix.len() + inner.len();
+        shown += 1;
+    }
+    if truncated && !marker_added && shown > 0 && avail >= 2 + ELLIPSIS.len() {
+        out.push_str(", ");
+        out.push_str(ELLIPSIS);
+    }
+    out.push(')');
+    out
 }
 
 fn req(nullable: bool) -> &'static str {
@@ -282,7 +416,7 @@ fn render_cols(
                 let label = if depth + 1 > MAX_NESTING_DEPTH
                     && matches!(c.logical_type, LogicalType::Table { .. })
                 {
-                    format!("table {{ … max depth {} … }}", MAX_NESTING_DEPTH)
+                    format!("table(… max depth {} …)", MAX_NESTING_DEPTH)
                 } else {
                     short_label(&c.logical_type, depth)
                 };
@@ -649,5 +783,94 @@ mod tests {
             ),
             "map(utf8, uint64?)"
         );
+
+        // Wide inner tables stay within the byte budget with
+        // balanced parens (no mid-token byte chop): later fields
+        // collapse to `…` when the budget runs out.
+        let wide = LogicalType::Map {
+            value: Box::new(LogicalType::Table {
+                fields: ["a", "b", "c", "d"]
+                    .iter()
+                    .map(|n| {
+                        ColumnSpec::new_without_description(
+                            *n,
+                            LogicalType::TimestampNanosUtc,
+                            true,
+                        )
+                    })
+                    .collect(),
+            }),
+            nullable: false,
+        };
+        let label = bounded_label(&wide, 3);
+        assert!(label.len() <= MAX_LABEL_BYTES, "bounded: {label}");
+        assert_eq!(
+            label.matches('(').count(),
+            label.matches(')').count(),
+            "balanced: {label}"
+        );
+        assert!(
+            label.contains("timestamp_nanos_utc"),
+            "first field type: {label}"
+        );
+        assert!(label.contains('…'), "later fields ellipsized: {label}");
+    }
+
+    #[test]
+    fn table_labels_reserve_ellipsis_marker() {
+        // The first field nearly fills the budget: the second field
+        // must still be acknowledged with `…`, not silently dropped
+        // (a 2-column table misrendered as a 1-column table).
+        let tricky = LogicalType::Map {
+            value: Box::new(LogicalType::Table {
+                fields: vec![
+                    ColumnSpec::new_without_description(
+                        "created_at_timestamp",
+                        LogicalType::DurationMicros,
+                        true,
+                    ),
+                    ColumnSpec::new_without_description("user_id", LogicalType::UInt64, true),
+                ],
+            }),
+            nullable: false,
+        };
+        let label = bounded_label(&tricky, 3);
+        assert!(label.len() <= MAX_LABEL_BYTES, "bounded: {label}");
+        assert_eq!(
+            label.matches('(').count(),
+            label.matches(')').count(),
+            "balanced: {label}"
+        );
+        assert!(
+            label.contains("created_at_timestamp"),
+            "first field shown: {label}"
+        );
+        assert!(label.contains('…'), "omission marked: {label}");
+
+        // Five 10-char names: the fourth field cannot fit alongside
+        // the reserved marker, so three names + `…` render.
+        let five: Vec<ColumnSpec> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|c| ColumnSpec::new_without_description(c.repeat(10), LogicalType::Utf8, true))
+            .collect();
+        let header = table_names_label(&five);
+        assert!(header.len() <= MAX_LABEL_BYTES, "bounded: {header}");
+        assert_eq!(
+            header.matches('(').count(),
+            header.matches(')').count(),
+            "balanced: {header}"
+        );
+        assert!(header.contains('…'), "fifth field marked: {header}");
+
+        // Tiny budgets collapse a non-empty table to the bare
+        // ellipsis, never an empty-looking `table()`.
+        let one = vec![ColumnSpec::new_without_description(
+            "x",
+            LogicalType::Utf8,
+            true,
+        )];
+        assert_eq!(table_label_within(&one, 3, 8), "…");
+        assert_eq!(table_label_within(&one, 3, 9), "…");
+        assert_eq!(table_label_within(&[], 3, 8), "table()");
     }
 }

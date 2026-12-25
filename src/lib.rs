@@ -574,32 +574,112 @@ pub fn lockfile_path(dir: &std::path::Path, spec: &TableSchema) -> std::path::Pa
 /// serialized files already on disk and cannot compile or evaluate
 /// downstream Rust code. Read-only test gates over the dumped files
 /// live in [`testing`].
+/// Whether `s` is a strict portable filename segment: non-empty,
+/// ASCII alphanumeric plus `_`, `-`, `.`, with no leading/trailing
+/// `.` and no `..`. Excluding `:` and control bytes keeps the
+/// segment from escaping `dir` on Windows (`C:` drive prefixes,
+/// NTFS alternate data streams), not just on POSIX.
+fn is_portable_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 pub fn dump_specs_to_dir(specs: &[TableSchema], dir: &std::path::Path) -> Result<(), SealError> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| SealError::TrustFile(format!("{}: {e}", dir.display())))?;
+    // Validate everything before writing anything: unsealable specs
+    // (empty columns, over-depth, bad decimals, reserved custom
+    // names, non-canonical versions) and path-traversal segments in
+    // `id`/`version` must never reach the filesystem.
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for spec in specs {
+        validate_schema(spec)?;
+        if !is_portable_segment(&spec.id) || !is_portable_segment(&spec.version) {
+            return Err(SealError::InvalidSchema(format!(
+                "spec `{}`: id/version must be portable filename segments \
+                 (ASCII alphanumeric, `_`, `-`, `.`; no leading/trailing `.` or `..`)",
+                spec.id
+            )));
+        }
+        let file_name = format!("{}.v{}.json", spec.id, spec.version);
+        let mut components = std::path::Path::new(&file_name).components();
+        let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none();
+        if !single_normal {
+            return Err(SealError::InvalidSchema(format!(
+                "spec `{}`: lockfile name `{file_name}` is not a single path segment",
+                spec.id
+            )));
+        }
+        if !seen.insert((spec.id.clone(), spec.version.clone())) {
+            return Err(SealError::InvalidSchema(format!(
+                "duplicate spec `{} v{}`: lockfiles must not clobber each other",
+                spec.id, spec.version
+            )));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| SealError::Io(format!("{}: {e}", dir.display())))?;
     for spec in specs {
         let path = lockfile_path(dir, spec);
         let mut pretty = serde_json::to_string_pretty(spec)
-            .map_err(|e| SealError::TrustFile(format!("{}: {e}", spec.id)))?;
+            .map_err(|e| SealError::InvalidSchema(format!("{}: {e}", spec.id)))?;
         pretty.push('\n');
-        std::fs::write(&path, pretty)
-            .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+        write_file_atomically(&path, &pretty)?;
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` atomically: sibling temp file +
+/// rename, so an interrupted generator never leaves a truncated
+/// lockfile behind (which would break subsequent `mint_lock` runs).
+/// The parent directory must already exist.
+/// Monotonic counter disambiguating temp files within one process:
+/// concurrent threads minting the same target must not collide on a
+/// pid-only temp name.
+static TEMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_file_atomically(path: &std::path::Path, contents: &str) -> Result<(), SealError> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "lockfile".to_string());
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp{}.{}",
+        std::process::id(),
+        counter
+    ));
+    std::fs::write(&tmp, contents).map_err(|e| SealError::Io(format!("{}: {e}", tmp.display())))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SealError::Io(format!("{}: {e}", path.display())));
     }
     Ok(())
 }
 
 /// Mint `path` from `expected`: `seal` when the file is missing,
-/// `seal_next` when it exists, writing the signed lockfile (parent
-/// dirs created). The file-writing counterpart to the read-only
-/// [`testing::check_lock`]: call it from a generator entrypoint
-/// (`xtask`, example, binary) when you intend to write, never from a
-/// per-run test gate.
+/// `seal_next` when it exists and the spec changed, writing the
+/// signed lockfile (parent dirs created, atomically) — or, when the
+/// existing seal already covers exactly `expected`, returning it
+/// unchanged without rewriting. The idempotent re-run case is the
+/// normal generator shape: re-running an `xtask` over several
+/// schemas where only one bumped must not fail on the unchanged
+/// ones (`seal_next` would reject the un-bumped version). The
+/// file-writing counterpart to the read-only [`testing::check_lock`]:
+/// call it from a generator entrypoint (`xtask`, example, binary)
+/// when you intend to write, never from a per-run test gate.
 pub fn mint_lock(
     path: &std::path::Path,
     expected: &TableSchema,
     signing_key: &SigningKey,
     sealed_at: &str,
 ) -> Result<SealedFile, SealError> {
+    // Validate the caller's timestamp up front, so even an idempotent
+    // hit below rejects a malformed `sealed_at` instead of returning
+    // the existing seal unchecked.
+    check_timestamp(sealed_at)?;
     let verifying = signing_key.verifying_key();
     let sealed = match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SealedFile::seal(
@@ -609,11 +689,21 @@ pub fn mint_lock(
             sealed_at,
         )?,
         Err(e) => {
-            return Err(SealError::TrustFile(format!("{}: {e}", path.display())));
+            return Err(SealError::Io(format!("{}: {e}", path.display())));
         }
         Ok(raw) => {
+            // `from_json` yields a `serde_json::Error` (there is no
+            // `SealError` to preserve); `InvalidSchema` with the file
+            // path and the underlying message is the typed mapping.
             let old = SealedFile::from_json(&raw)
-                .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+                .map_err(|e| SealError::InvalidSchema(format!("{}: {e}", path.display())))?;
+            // Verify before trusting the compare: a tampered file
+            // that happens to carry the expected schema bytes must
+            // fail on its signature, not short-circuit as a hit.
+            old.verify(&verifying)?;
+            if old.schema.canonical_bytes() == expected.canonical_bytes() {
+                return Ok(old);
+            }
             SealedFile::seal_next(
                 &old,
                 expected.clone(),
@@ -627,11 +717,10 @@ pub fn mint_lock(
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+                .map_err(|e| SealError::Io(format!("{}: {e}", path.display())))?;
         }
     }
-    std::fs::write(path, sealed.to_json_pretty())
-        .map_err(|e| SealError::TrustFile(format!("{}: {e}", path.display())))?;
+    write_file_atomically(path, &sealed.to_json_pretty())?;
     Ok(sealed)
 }
 
@@ -739,6 +828,8 @@ pub enum SealError {
     BadType(String),
     #[error("bad sealed_at timestamp (want second-precision YYYY-MM-DDTHH:MM:SSZ, e.g. 2026-01-01T00:00:00Z): {0}")]
     BadTimestamp(String),
+    #[error("i/o error: {0}")]
+    Io(String),
 }
 
 /// The single signed payload: schema content, creation time, and key id,

@@ -70,7 +70,7 @@ jobs:
       # Install deny/audit/sort via pinned installer action (no `curl | sh`).
       # SHA + version comment borrowed from oxdock-rs CI.
       - name: Install tools
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-deny,cargo-audit,cargo-sort
           checksum: true

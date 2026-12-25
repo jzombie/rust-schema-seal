@@ -1,0 +1,74 @@
+# Pre-render hook (.oxdock-render.json `hooks.pre`): regenerates every
+# generated input the templates consume:
+#   1. `assets/*.svg` via the `schema_to_svg` example (the specs
+#      live there; the committed SVGs are its output).
+#   2. `.oxdock/template/_global/values.json`: the version trio
+#      (`version`, `version_req`, `version_series`) derived from
+#      `[workspace.package] version`, so a bump there is the only
+#      edit needed.
+#   3. `.oxdock/template/readme/fragments/rendering-demo.md.tmpl`:
+#      the pre-rendered Markdown table, captured from the
+#      `rendering_demo_markdown` example's stdout and embedded in
+#      the readme template as a local fragment
+#      (`$files.local.rendering-demo`).
+# Runs inside oxdock-render before the child assembles, so the
+# values and fragment written here are what the render reads.
+IMPORT [STD]
+# Only the non-seeded names: the engine already mirrors PATH, HOME,
+# USERPROFILE, TMPDIR, TEMP/TMP, APPDATA/LOCALAPPDATA, SystemRoot,
+# PATHEXT, etc. from the host at session start (ENV_CONTRACTS seeded
+# defaults). The workspace root is an io override the render host
+# inserts; the rest are cargo/rustup overrides the seed does not carry.
+INHERIT_ENV [
+  OXDOCK_WORKSPACE_ROOT,
+  CARGO_HOME,
+  RUSTUP_HOME,
+  CARGO_TARGET_DIR,
+  RUSTUP_TOOLCHAIN
+]
+WORKSPACE LOCAL
+WORKDIR "{{ env:OXDOCK_WORKSPACE_ROOT }}"
+
+ECHO_STDERR "pre-render hook: regenerating assets (schema_to_svg example)"
+RUN [
+  "cargo",
+  "run",
+  "--quiet",
+  "--example",
+  "schema_to_svg"
+]
+
+LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+LET $version: STRING = $manifest.workspace.package.version
+LET $caps: LIST<STRING> = TEXT_EXTRACT($version, "^([0-9]+)\\.([0-9]+)\\.([0-9]+)(-[0-9A-Za-z.-]+)?$")
+IF LEN($caps) < 4 {
+  FAIL "workspace.package.version '{{ $version }}' is not a three-part version (want X.Y.Z with optional -suffix)"
+}
+LET $version_req: STRING = "{{ $caps.1 }}.{{ $caps.2 }}"
+LET $version_series: STRING = "{{ $version_req }}.x"
+TYPE VERSION_TRIO = MAP<
+  version: STRING,
+  version_req: STRING,
+  version_series: STRING
+>
+LET $values: VERSION_TRIO = {
+  version: $version,
+  version_req: $version_req,
+  version_series: $version_series
+}
+LET $json: STRING = TO_JSON($values)
+WRITE ".oxdock/template/_global/values.json" $json
+ECHO_STDERR "pre-render hook: wrote .oxdock/template/_global/values.json"
+
+LET $md: STRING = RUN [
+  "cargo",
+  "run",
+  "--quiet",
+  "--example",
+  "rendering_demo_markdown"
+]
+WHILE TEXT_ENDS_WITH($md, "\n") {
+  $md = TEXT_TRIM_SUFFIX($md, "\n")
+}
+WRITE ".oxdock/template/readme/fragments/rendering-demo.md.tmpl" "{{ $md }}\n"
+ECHO_STDERR "pre-render hook: wrote .oxdock/template/readme/fragments/rendering-demo.md.tmpl"

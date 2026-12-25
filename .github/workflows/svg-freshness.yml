@@ -40,16 +40,16 @@ jobs:
       # PATH; the verify step below fails closed if a replaced asset
       # yields different bytes. xtask invokes the binary from PATH;
       # it is not a Cargo dependency.
-      - uses: jzombie/rust-oxdock@82ba28420b08621a95292dbf6cb716f197f25ed5 # v0.52.1-alpha
+      - uses: jzombie/rust-oxdock@df34a0ef5244756608b9ef946947e16c769d8be5 # v0.57.0-alpha
         with:
           product: oxdock-render
-          version: v0.52.1-alpha
+          version: v0.57.0-alpha
       - name: Verify oxdock-render binary digest
         shell: bash
         run: |
           set -euo pipefail
           bin="$(command -v oxdock-render)"
-          printf '%s  %s\n' "6b53b0ed0e289459ae361e7430a388d5fda40660e25fa3787cdf9a016291ac06" "${bin}" | sha256sum -c -
+          printf '%s  %s\n' "08ddc7ccc70efb2ec407c7cca84a3b8b7b4f8e3c05aaba1339f4f3366a657ee5" "${bin}" | sha256sum -c -
       # `cargo xtask` regenerates the SVGs, rewrites the version
       # values from [workspace.package], and renders README.md,
       # SPEC.md, SECURITY.md, and this workflow from the templates

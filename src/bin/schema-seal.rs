@@ -14,7 +14,7 @@ use schema_seal::{SchemaMetadata, SealedFile, TableSchema, TrustStore};
 use std::path::Path;
 
 #[derive(Parser)]
-#[command(version, about = "Seal, evolve, and verify TableSchema locks")]
+#[command(version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

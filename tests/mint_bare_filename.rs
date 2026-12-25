@@ -8,7 +8,7 @@
 //! the excursion; each integration target is its own process, so parallel
 //! `cargo test` workers are unaffected.
 
-use schema_seal::testing::mint_lock;
+use schema_seal::mint_lock;
 use schema_seal::{ColumnSpec, LogicalType, SealedFile, SigningKey, TableSchema};
 
 #[test]

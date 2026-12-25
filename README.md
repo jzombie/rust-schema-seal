@@ -19,6 +19,7 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 - [A spec in code: every column kind](#a-spec-in-code-every-column-kind)
 - [Evolution: diff and require_backward_compatible](#evolution-diff-and-require_backward_compatible)
 - [Keyless drift locking (no keys, no signatures)](#keyless-drift-locking-no-keys-no-signatures)
+  - [Where dumping runs: downstream code, not the CLI binary](#where-dumping-runs-downstream-code-not-the-cli-binary)
 - [Signing and trust stores (optional)](#signing-and-trust-stores-optional)
   - [Sealing with a raw key: seal, verify, pin, persist](#sealing-with-a-raw-key-seal-verify-pin-persist)
   - [Trust store: anchor, scope, and status enforcement](#trust-store-anchor-scope-and-status-enforcement)
@@ -39,12 +40,12 @@ Pure Rust, cross-platform (Win/Linux/macOS, x86_64/aarch64). See
 
 ```toml
 [dependencies]
-schema-seal = "0.3"
+schema-seal = "0.4"
 # Optional Arrow schema conversion and validation (`arrow` feature):
-# schema-seal = { version = "0.3", features = ["arrow"] }
+# schema-seal = { version = "0.4", features = ["arrow"] }
 # Optional Arrow batch construction and validation (`arrow-array` feature,
 # implies `arrow`):
-# schema-seal = { version = "0.3", features = ["arrow-array"] }
+# schema-seal = { version = "0.4", features = ["arrow-array"] }
 ```
 
 Sealing needs no extra key crate: key types are re-exported as
@@ -102,6 +103,18 @@ let spec = TableSchema {
             },
             true,
             "Tags.",
+        ),
+        // Homogeneous map: arbitrary string keys, one shared value type.
+        // `nullable: true` makes the values optional (`null` allowed);
+        // omit it (or `false`) for required values.
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
         ),
     ],
 };
@@ -248,9 +261,10 @@ JSON at startup, and gate every test run:
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 use schema_seal::testing::{
     assert_chain_compatible, assert_lockfiles_match, assert_specs_committed,
-    dump_specs_to_dir, lockfile_path,
 };
-use schema_seal::{ColumnSpec, LogicalType, SealError, TableSchema};
+use schema_seal::{
+    ColumnSpec, LogicalType, SealError, TableSchema, dump_specs_to_dir, lockfile_path,
+};
 
 let spec = TableSchema {
     id: "demo".into(),
@@ -294,6 +308,44 @@ let _ = std::fs::remove_dir_all(&dir);
 # Ok(())
 # }
 ```
+
+### Where dumping runs: downstream code, not the CLI binary
+
+A `TableSchema` is a Rust value in *your* crate's code. The
+`schema-seal` CLI binary cannot compile or evaluate another
+project's Rust; it operates only on serialized files already on disk
+(sealing, verifying, diffing, fingerprinting). So specs are
+materialized by downstream code calling `schema_seal::dump_specs_to_dir`
+(crate root, not the `testing` module): the unconditional writer
+for any entrypoint that intends to write — an `xtask`, an example,
+or a generator binary. The `testing` helpers stay read-only gates
+over the dumped files; pair the generator with
+`assert_lockfiles_match` as the per-run drift gate:
+
+```rust,ignore
+// In the downstream crate's xtask / example / generator binary:
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = Path::new("schemas");
+    schema_seal::dump_specs_to_dir(&[my_spec()], dir)?;
+    Ok(())
+}
+
+#[test]
+fn schema_matches_committed() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+    schema_seal::testing::assert_lockfiles_match(&[my_spec()], &dir);
+}
+```
+
+Regenerate after a spec change by re-running the generator
+entrypoint, then commit the dumped file(s). The mechanisms are
+distinct: crate-root `dump_specs_to_dir` writes unsigned keyless
+spec JSON from in-memory downstream values; crate-root
+`mint_lock` cuts signed `.sealed.json` lockfiles from a generator
+entrypoint (see below);
+the `schema-seal` CLI binary seals and verifies already-serialized
+files on disk. No environment variables are involved in any of
+them — writing happens exactly when a generator entrypoint runs.
 
 ## Signing and trust stores (optional)
 
@@ -416,13 +468,15 @@ assert!(matches!(
 # }
 ```
 
-Signed lockfiles use the same test helpers: `mint_lock` cuts or
-re-cuts a sealed file, and `check_lock` verifies it against the
-code-derived spec on normal runs:
+Signed lockfiles split the same way: crate-root `mint_lock` cuts
+or re-cuts a sealed file from a generator entrypoint, and
+`testing::check_lock` verifies it against the code-derived spec
+with only a `VerifyingKey` on normal runs:
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-use schema_seal::testing::{check_lock, mint_lock};
+use schema_seal::mint_lock;
+use schema_seal::testing::check_lock;
 use schema_seal::{ColumnSpec, LogicalType, SigningKey, TableSchema};
 
 let sk = SigningKey::from_bytes(&[7u8; 32]);
@@ -441,7 +495,7 @@ let path = dir.join("demo.v1.sealed.json");
 
 let minted = mint_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
 minted.verify(&sk.verifying_key())?;
-check_lock(&path, &spec, &sk, "2026-01-01T00:00:00Z")?;
+check_lock(&path, &spec, &sk.verifying_key())?;
 
 // Re-cut in place after a compatible spec bump: `mint_lock` seals the
 // next version over the existing file.
@@ -450,11 +504,11 @@ v2.version = "2".into();
 v2.columns.push(ColumnSpec::new("note", LogicalType::Utf8, true, "Note."));
 let reminted = mint_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
 reminted.verify(&sk.verifying_key())?;
-check_lock(&path, &v2, &sk, "2026-02-01T00:00:00Z")?;
+check_lock(&path, &v2, &sk.verifying_key())?;
 
 let mut drifted = spec.clone();
 drifted.columns.clear();
-assert!(check_lock(&path, &drifted, &sk, "2026-01-01T00:00:00Z").is_err());
+assert!(check_lock(&path, &drifted, &sk.verifying_key()).is_err());
 
 let _ = std::fs::remove_dir_all(&dir);
 # Ok(())
@@ -587,11 +641,13 @@ through the same `Validator` under the `arrow`, `arrow-array`, and
 The unified `Validator` checks a `serde_json::Value` against the
 code-derived spec: non-nullable columns must be present and non-null,
 JSON types must match each `LogicalType` (including range-checked
-scalars), nested `Table` values recurse, `List` elements are each
-checked. Compile once with `Validator::strict` (writers: unknown keys
-fail) or `Validator::open` (readers: unknown keys and missing nullable
-fields tolerated); construction validates the spec and caches its
-fingerprint, so per-row validation pays no SHA-256. JSON validation is
+scalars), nested `Table` values recurse, `List` elements and `Map`
+values are each checked (map keys are data, so strict mode allows
+arbitrary keys inside a map). Compile once with `Validator::strict`
+(writers: unknown keys fail) or `Validator::open` (readers: unknown
+keys and missing nullable fields tolerated); construction validates
+the spec and caches its fingerprint, so per-row validation pays no
+SHA-256. JSON validation is
 structural wire checking: decimals, temporals, and binaries travel as
 strings/numbers and are not format-checked:
 
@@ -633,6 +689,19 @@ let spec = TableSchema {
             true,
             "Tags.",
         ),
+        // Homogeneous map: arbitrary string keys, one shared value
+        // type. `nullable: true` allows `null` values (keys are
+        // data, so they are always required and never rejected as
+        // undeclared, even in strict mode).
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 
@@ -641,7 +710,8 @@ let valid: serde_json::Value = serde_json::json!({
     "qty": 3,
     "cik": "0000320193",
     "address": {"street": "Main St"},
-    "tags": ["x", "y"]
+    "tags": ["x", "y"],
+    "languages": {"Rust": 120, "Go": null}
 });
 let strict = Validator::strict(&spec)?;
 let open = Validator::open(&spec)?;
@@ -674,6 +744,7 @@ struct Order {
     cik: String,
     address: Option<Address>,
     tags: Vec<String>,
+    languages: std::collections::BTreeMap<String, Option<u64>>,
 }
 let row = Order {
     id: "a1".into(),
@@ -685,6 +756,7 @@ let row = Order {
         zip: None,
     }),
     tags: vec!["x".into()],
+    languages: [("Rust".into(), Some(120)), ("Go".into(), None)].into(),
 };
 strict.validate_struct(&row)?;
 // The testing helper wraps the same strict check with panics.
@@ -1138,6 +1210,15 @@ let spec = TableSchema {
             true,
             "Address.",
         ),
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 
@@ -1149,7 +1230,7 @@ assert_eq!(Svg.name(), "svg");
 assert_eq!(Svg.extension(), "svg");
 # }
 ```
-![demo schema: ticker and shares columns plus an embedded address table](assets/rendering-demo.svg)
+![demo schema: ticker and shares columns, an embedded address table, and a languages map](assets/rendering-demo.svg)
 
 ### Markdown rendering
 
@@ -1180,6 +1261,15 @@ let spec = TableSchema {
             true,
             "Address.",
         ),
+        ColumnSpec::new(
+            "languages",
+            LogicalType::Map {
+                value: Box::new(LogicalType::UInt64),
+                nullable: true,
+            },
+            true,
+            "Minutes by language.",
+        ),
     ],
 };
 
@@ -1207,6 +1297,7 @@ Demo.
 | `address` | `table(street: utf8, zip: utf8)` | nullable | Address. |
 | `address`.`street` | `utf8` | nullable | Street. |
 | `address`.`zip` | `utf8` | nullable | ZIP. |
+| `languages` | `map(utf8, uint64?)` | nullable | Minutes by language. |
 
 ## CLI
 

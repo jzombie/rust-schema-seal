@@ -5,7 +5,7 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Workspace task runner: regenerate SVGs and render README/SPEC/SECURITY from templates."
+description = "Thin `cargo xtask` wrapper forwarding to the oxdock-render binary."
 publish = false
 
 [[bin]]

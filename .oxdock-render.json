@@ -8,7 +8,9 @@
   ],
   "generated": [],
   "hooks": {
-    "pre": [],
+    "pre": [
+      ".oxdock/hooks/pre-render.oxfile"
+    ],
     "post": []
   }
 }

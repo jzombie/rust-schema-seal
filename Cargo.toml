@@ -9,7 +9,7 @@ documentation = "https://docs.rs/schema-seal"
 repository.workspace = true
 license.workspace = true
 readme = "README.md"
-exclude = [".cargo/", ".github/", ".oxdock/", "AGENTS.md", "render.json", "xtask/"]
+exclude = [".cargo/", ".github/", ".oxdock/", ".oxdock-render.json", "AGENTS.md", "xtask/"]
 keywords = ["schema", "versioning", "ed25519", "lockfile", "compatibility"]
 categories = ["cryptography", "data-structures", "development-tools"]
 
@@ -22,11 +22,26 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jzombie/rust-schema-seal"
+
+# OxDock release pipeline (see .github/workflows/oxdock-release.yml):
+# the reusable generic-release workflow resolves what ships from
+# this table; with no release_oxfile its default Rust release
+# script reads it. The bin is feature-gated (`cli`), so build
+# args and the captured-usage command both enable it explicitly.
+[workspace.metadata.release]
+release_branch = "main"
+release_bins = ["schema-seal"]
+release_build_args = ["--features=cli"]
+release_usage_commands = [
+    { title = "schema-seal", command = "cargo run --locked -p schema-seal --features=cli -- --help" },
+]
+release_publish_crates_io = true
+release_github_release = true
 
 [[bin]]
 name = "schema-seal"

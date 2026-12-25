@@ -1,0 +1,68 @@
+# schema-seal release: hand-maintained on purpose — a static
+# caller with nothing dynamic to render, so it is not an
+# oxdock-render template. It dispatches OxDock's reusable
+# generic-release pipeline (prepare + finalize in one call).
+# What ships is declared in [workspace.metadata.release] in
+# Cargo.toml; with no release_oxfile the pipeline's default Rust
+# release script builds the `schema-seal` bin (`--features cli`),
+# captures its `--help` output into the release notes, publishes
+# to crates.io, and tags `v<version>` with a GitHub Release.
+# Real publishes dispatch from `main` (release_branch); preview
+# dispatches stop after resolve and publish nothing.
+#
+# One-time repo setup (settings, not code): the `release`
+# environment, read-and-write workflow permissions for direct
+# dispatches, and the CARGO_REGISTRY_TOKEN secret inherited by
+# the live finalize job.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_version:
+        description: "Version to release (must equal the resolved version)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (no publish, tag, or release)"
+        required: false
+        default: true
+        type: boolean
+      preview_release_notes:
+        description: "Preview only: run resolve, show the exact release notes, then stop (publishes nothing regardless of dry_run)"
+        required: false
+        default: false
+        type: boolean
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else main)"
+        required: false
+        default: ""
+        type: string
+
+# One release at a time per mode: previews, dry runs, and live
+# publishes queue separately so a trial can never head-of-line
+# block (or be replaced by) a real publish.
+concurrency:
+  group: release-${{ inputs.preview_release_notes && 'preview' || inputs.dry_run && 'dry-run' || 'live' }}
+  cancel-in-progress: false
+
+# The default token stays read-only for the whole workflow; the
+# release job widens it for itself alone (inherited by the
+# pipeline's live finalize job).
+permissions:
+  contents: read
+
+# Release jobs use no cache, on live or dry runs.
+cache-mode: none
+
+jobs:
+  release:
+    uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v0.58.0-alpha
+    permissions:
+      contents: write
+    secrets: inherit
+    with:
+      confirm_version: ${{ inputs.confirm_version }}
+      dry_run: ${{ inputs.dry_run || inputs.preview_release_notes }}
+      preview_release_notes: ${{ inputs.preview_release_notes }}
+      staging_branch: ${{ inputs.staging_branch }}
